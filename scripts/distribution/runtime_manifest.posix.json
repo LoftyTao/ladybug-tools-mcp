@@ -1,0 +1,57 @@
+{
+  "linux-x64": {
+    "python": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "7e1adaea26c959d13aa1120be1ae62a1ea1bb52adcb382679fffe9217e22adff"
+    },
+    "openstudio": {
+      "url": "https://github.com/NatLabRockies/OpenStudio/releases/download/v3.11.0/OpenStudio-3.11.0%2B241b8abb4d-Ubuntu-24.04-x86_64.tar.gz",
+      "sha256": "69456da262a4c2c11e6d12b554e27d4fb1947850bb219f987d7b2d0d84893fc7",
+      "root": "OpenStudio-3.11.0+241b8abb4d-Ubuntu-24.04-x86_64/usr/local/openstudio-3.11.0"
+    },
+    "openstudio_csharp": {
+      "url": "https://api.nuget.org/v3-flatcontainer/nrel.openstudio.linux-x64/3.11.0/nrel.openstudio.linux-x64.3.11.0.nupkg",
+      "sha256": "8e40fb049476c12a2d987d781bc531ffdfa75c4fc3ab2cf349236f6e555760ef"
+    },
+    "radiance": {
+      "url": "https://github.com/LBNL-ETA/Radiance/releases/download/rad5R4/Radiance_4ee32974_Linux.zip",
+      "sha256": "76a8032c582cef97f206d5b27f2d7ef2c9f9ce27b4dabf9fe1a23479787f73b5"
+    },
+    "ironbug": {
+      "url": "https://github.com/MingboPeng/Ironbug/releases/download/v1.26.1/ironbug.console.linux-1.26.1.zip",
+      "sha256": "168ed8e657cad8ec82fee20e8d7abc5fb158e623a0d15a2018b025a68f38f418"
+    },
+    "dotnet": {
+      "url": "https://builds.dotnet.microsoft.com/dotnet/Runtime/8.0.34/dotnet-runtime-8.0.34-linux-x64.tar.gz",
+      "sha256": "eeeccf584ed7f114294eb8feec068f995573c9c2fe058294b5f46df46bbbd10c"
+    }
+  },
+  "osx-arm64": {
+    "python": {
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only_stripped.tar.gz",
+      "sha256": "9d6d9d0d85feda3f9cb4eb3e048f0fed21ed280feda087927eaa4fbc7124826f"
+    },
+    "openstudio": {
+      "url": "https://github.com/NatLabRockies/OpenStudio/releases/download/v3.11.0/OpenStudio-3.11.0%2B241b8abb4d-Darwin-arm64.tar.gz",
+      "sha256": "b7f859038e2962371ff1e12ffe509235f01a7d54f631f04b458dfb5d7be36464",
+      "root": "OpenStudio-3.11.0+241b8abb4d-Darwin-arm64"
+    },
+    "openstudio_csharp": {
+      "url": "https://api.nuget.org/v3-flatcontainer/nrel.openstudio.macos-arm64/3.11.0/nrel.openstudio.macos-arm64.3.11.0.nupkg",
+      "sha256": "8e6322a02cf00b9a3785a09ae491fb1b154b9c303b8b388c4b62a6b0c9558ae2"
+    },
+    "radiance": {
+      "url": "https://codeload.github.com/LBNL-ETA/Radiance/tar.gz/4ee32974b15851bd7f2cfc45153d5ddc9a75f324",
+      "filename": "Radiance-4ee32974.tar.gz",
+      "sha256": "282cc870d022769e3417cb2f0bebb38c8b8b518433563141d0d764b8daa2ece7"
+    },
+    "ironbug": {
+      "url": "https://github.com/MingboPeng/Ironbug/releases/download/v1.26.1/ironbug.console.macos-1.26.1.zip",
+      "sha256": "37fb424d826629658cf072bd27e71a7bd0141d0761a8c26549b877983511c229"
+    },
+    "dotnet": {
+      "url": "https://builds.dotnet.microsoft.com/dotnet/Runtime/8.0.34/dotnet-runtime-8.0.34-osx-arm64.tar.gz",
+      "sha256": "000fdfe324acbc9175577fbf2b8f57f6e38334546dacdd3ceaf41e94caf1de9c"
+    }
+  }
+}

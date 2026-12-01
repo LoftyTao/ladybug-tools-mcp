@@ -1288,11 +1288,11 @@ and offline corresponding-source archive layout:
 - **`System.Security.Permissions` `{versions['system_security_permissions']}`** (and transitive
   `System.Windows.Extensions`): `MIT`
   ([`System.Security.Permissions-LICENSE.TXT`](components/ironbug_bridge/System.Security.Permissions-LICENSE.TXT))
-- **Microsoft .NET 8 Runtime Distributable Code (Self-Contained App Bundling Only)**:
-  The Microsoft .NET 8 runtime binaries (`coreclr.dll`, `hostfxr.dll`, BCL assemblies) are bundled
-  exclusively inside the self-contained `IronbugBridge.exe` sidecar application and are NOT
-  redistributed as a standalone runtime or linked into AGPL source code.
-  License & third-party notices:
+- **.NET 8 runtime**. The macOS and Linux offline archives carry the upstream runtime for the
+  Ironbug console and bridge. Its MIT license and third-party notices are included in
+  `runtimes/dotnet/LICENSE.txt` and `runtimes/dotnet/ThirdPartyNotices.txt`.
+- **Windows .NET 8 Runtime (Self-Contained App Bundling Only)**. The installer carries
+  `IronbugBridge.exe` with its runtime under the following notices.
   [`MICROSOFT_DOTNET_LICENSE.txt`](components/ironbug_bridge/MICROSOFT_DOTNET_LICENSE.txt),
   [`MICROSOFT_DOTNET_THIRD_PARTY_NOTICES.txt`](components/ironbug_bridge/MICROSOFT_DOTNET_THIRD_PARTY_NOTICES.txt).
 

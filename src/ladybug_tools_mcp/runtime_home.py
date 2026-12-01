@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 import hashlib
 import importlib.metadata
@@ -9,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import shutil
 import subprocess
@@ -600,7 +602,7 @@ def _target_python_home_for_cfg(home: Path, raw_config: dict[str, Any], cfg_text
 def _update_pyvenv_cfg(cfg_path: Path, py_home: Path) -> bool:
     py_exe = py_home / ("python.exe" if os.name == "nt" else "bin/python3")
     original = cfg_path.read_text(encoding="utf-8")
-    target_home = str(py_home)
+    target_home = str(py_exe.parent)
     target_exe = str(py_exe)
     saw_home = False
     saw_exe = False
@@ -781,7 +783,8 @@ def _resolve_target_python_for_record(home_dir: Path, python: str | Path | None)
             if not cand.is_absolute():
                 cand = home_dir / cand
             if cand.is_file():
-                return cand.resolve()
+                # On POSIX resolving the final symlink bypasses the installed venv.
+                return cand.absolute()
     return Path(sys.executable).resolve()
 
 
@@ -1057,6 +1060,13 @@ def _prune_collected_dirs(dirs: set[Path], home_res: Path) -> None:
             pass
 
 
+def _pack_platform() -> str:
+    system = {"win32": "win", "darwin": "osx"}.get(sys.platform, sys.platform)
+    machine = platform.machine().lower()
+    arch = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}.get(machine, machine)
+    return f"{system}-{arch}"
+
+
 def install_pack(
     pack_file: str | Path,
     home: str | Path | None = None,
@@ -1071,7 +1081,7 @@ def install_pack(
     if not archive_path.is_file():
         raise FileNotFoundError(f"Pack archive not found: {archive_path}")
 
-    expected_platform = "win-x64" if os.name == "nt" else ("osx-arm64" if sys.platform == "darwin" else "linux-x64")
+    expected_platform = _pack_platform()
 
     with ZipFile(archive_path, "r") as zf:
         info_by_name = {}
@@ -1102,10 +1112,8 @@ def install_pack(
             raise ValueError(f"Invalid pack name in pack.json: {name!r}")
         if not isinstance(version, str) or not version.strip():
             raise ValueError("Invalid pack version in pack.json.")
-        if platform_val != "win-x64" and platform_val != expected_platform:
+        if platform_val != expected_platform:
             raise ValueError(f"Incompatible pack platform {platform_val!r} (expected {expected_platform!r}).")
-        if os.name == "nt" and platform_val != "win-x64":
-            raise ValueError(f"Incompatible pack platform {platform_val!r} on Windows x64.")
         installed_os = _installed_openstudio_version(home_dir)
         if not _versions_compatible(installed_os, compat_os):
             raise ValueError(
@@ -1385,6 +1393,7 @@ def _probe_command(
     cwd: Path | None = None,
     timeout: float = 15.0,
     allow_exit_codes: tuple[int, ...] = (0,),
+    check_stdout: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     try:
         proc = subprocess.run(
@@ -1401,7 +1410,9 @@ def _probe_command(
         )
         combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
         return {
-            "ok": proc.returncode in allow_exit_codes and bool(combined),
+            "ok": proc.returncode in allow_exit_codes and (
+                check_stdout(proc.stdout) if check_stdout is not None else bool(combined)
+            ),
             "command": cmd,
             "returncode": proc.returncode,
             "output": combined[:500],
@@ -1412,6 +1423,14 @@ def _probe_command(
             "command": cmd,
             "error": str(exc),
         }
+
+
+def _bridge_health_ok(stdout: str) -> bool:
+    try:
+        response = json.loads(stdout.splitlines()[0])
+        return bool(response.get("ok") and response["result"].get("ok"))
+    except (ValueError, AttributeError, IndexError, KeyError):
+        return False
 
 
 def _run_smoke_probes(
@@ -1473,15 +1492,8 @@ def _run_smoke_probes(
             cmd = [ib_paths.dotnet_exe, "--roll-forward", "Major", str(ib_paths.bridge_dll), "--ironbug-dir", str(ib_paths.ironbug_dir), "--command", "health"]
         if ib_paths.openstudio_csharp_dir:
             cmd.extend(["--openstudio-csharp-dir", str(ib_paths.openstudio_csharp_dir)])
-        ib_probe = _probe_command(cmd, env=ib_env, timeout=20.0)
-        if ib_probe.get("ok"):
-            first_line = (ib_probe.get("output") or "").splitlines()[0]
-            try:
-                parsed = json.loads(first_line)
-                ib_probe["ok"] = bool(parsed.get("ok") and (parsed.get("result") or {}).get("ok"))
-                ib_probe["self_contained"] = ib_paths.is_self_contained
-            except (ValueError, AttributeError):
-                ib_probe["ok"] = False
+        ib_probe = _probe_command(cmd, env=ib_env, timeout=20.0, check_stdout=_bridge_health_ok)
+        ib_probe["self_contained"] = ib_paths.is_self_contained
         probes["ironbug_bridge"] = ib_probe
     except Exception as exc:
         probes["ironbug_bridge"] = {"ok": False, "error": str(exc)}

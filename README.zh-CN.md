@@ -133,6 +133,23 @@ Windows x86_64 推荐使用 [GitHub Releases](https://github.com/LoftyTao/ladybu
 └── Gardens\                             # 默认 Gardens 根目录（位于 <LBT_MCP_HOME> 外，卸载时保留）
 ```
 
+### macOS 和 Linux 离线包
+
+Distribution 工作流为 Apple Silicon 上的 macOS 15 生成 `lbt-mcp-<版本>-osx-arm64.tar.gz`，为 Ubuntu 24.04 x86_64 生成 `lbt-mcp-<版本>-linux-x64.tar.gz`。包内含 Python 3.12 及依赖、OpenStudio、EnergyPlus、Radiance、带专用 .NET 运行时的 Ironbug、LBT Measures、Fairyfly/Gmsh，以及 Rune 桌面和 Web 查看器。手动运行工作流可在 Actions 的产物中下载，版本标签触发的构建会把归档和 SHA-256 校验值附到对应 Release。
+
+将下载的归档解压到当前用户可写的新目录。在 Ubuntu 上，应在断网前备好系统图形库，包括 Gmsh 所需的 `libglu1-mesa` 和 Rune 所需的 Vulkan/Mesa 驱动及 Wayland/XKB 库。把第一行改为实际下载路径，以下命令会将项目保存在 `~/Gardens`。
+
+```sh
+archive="$HOME/Downloads/lbt-mcp-<version>-<platform>.tar.gz"
+mkdir -p "$HOME/.local/share"
+tar -xzf "$archive" -C "$HOME/.local/share"
+lbt="$HOME/.local/share/$(basename "$archive" .tar.gz)/bin/lbt-mcp"
+"$lbt" runtime sync --gardens "$HOME/Gardens"
+"$lbt" doctor --smoke
+```
+
+运行 `"$lbt" status`，将输出中 `launcher` 的绝对路径填入 MCP 客户端的 `command`，参数填 `["serve"]`。移动安装目录后，在新位置重新运行 `runtime sync`。需要街区模拟时，macOS 和 Linux 可另行安装对应平台的 URBANopt CLI。[URBANopt 1.4.0-rc1 安装包](https://github.com/urbanopt/urbanopt-cli/releases/tag/v1.4.0.rc1)
+
 ### CLI 诊断、运行时、扩展包与 Flowerpot 命令
 
 通过 `<LBT_MCP_HOME>\bin\lbt-mcp.exe`（或在 Python 环境中使用 `lbt-mcp`）执行服务启动、状态查询、诊断检查、运行时同步、扩展包和 Flowerpot 管理：
@@ -155,7 +172,7 @@ Windows 上的 Rhino 8 用户可在安装 Ladybug Tools MCP 后运行 `lbt-mcp f
 
 Garden 版本管理需要 `PATH` 中可用的 Git。DES/Modelica 依赖 GeoJSON Modelica Translator、ThermalNetwork 和 Modelica Buildings Library。OpenDSS 需要已初始化的 URBANopt Python 环境。RNM 和 REopt 需要兼容的本地服务。
 
-Windows x86_64 是主要的一体化离线验收平台；Linux x86_64 和 macOS Apple Silicon 通过同一 CI 流程基于 PyPI / 源码构建包运行基础 MCP 与单元/契约检查。Flowerpot 仅保留 Windows Rhino/Grasshopper 边界；Fairyfly/THERM 已内置跨平台 `pyHygroThermFEM-Fairyfly` C++20 求解器与无头 Gmsh Q4 网格划分器，可在 Windows、Linux 与 macOS 上直接运行稳态、瞬态及热湿耦合模拟（无需额外安装外部 LBNL THERM）。详见 [Release Notes](https://github.com/LoftyTao/ladybug-tools-mcp/releases) 与 [distribution workflow](https://github.com/LoftyTao/ladybug-tools-mcp/actions/workflows/distribution.yml)。
+Flowerpot 支持 Windows 上的 Rhino/Grasshopper。三个平台的 Fairyfly/THERM 均内置 C++20 求解器和无头 Gmsh Q4 网格划分器，可直接运行稳态、瞬态及热湿耦合模拟。发布工作流会对解压后的 macOS 和 Linux 离线包执行 stdio MCP 握手与原生引擎探测。[Distribution 工作流](https://github.com/LoftyTao/ladybug-tools-mcp/actions/workflows/distribution.yml)
 
 ### 模拟运行环境
 
@@ -185,13 +202,13 @@ uv venv --python 3.12
 uv pip install --prerelease allow -e .
 ```
 
-源码构建 wheel 支持 `LBT_MCP_REQUIRE_HYGROTHERM_NATIVE=1`、`LBT_MCP_REQUIRE_IRONBUG_BRIDGE=1` 与 `LBT_MCP_REQUIRE_RUNE_VIEWER=1`；Windows 离线安装包及对应源码包通过 `scripts/distribution/build_windows_bundle.py` 和 `scripts/distribution/build_corresponding_source.py` 生成。
+源码构建 wheel 支持 `LBT_MCP_REQUIRE_HYGROTHERM_NATIVE=1`、`LBT_MCP_REQUIRE_IRONBUG_BRIDGE=1` 与 `LBT_MCP_REQUIRE_RUNE_VIEWER=1`。在上述 macOS 或 Linux 本机使用 Python 3.12、uv 和 Cargo，macOS 还需 CMake 和 Xcode 命令行工具。将对应平台的 wheel 与 `scripts/build_rune_web.py` 生成的资源传给 `python3.12 scripts/distribution/build_posix_bundle.py --wheel dist/<native-wheel>.whl --web-dir rune_viewer/target/web`，离线包会写入 `dist/posix-offline/`。Windows 安装包及配套源码包分别由 `scripts/distribution/build_windows_bundle.py` 和 `scripts/distribution/build_corresponding_source.py` 生成。
 
 ## 代理客户端配置指南
 
 请按各代理客户端的配置格式手动添加 MCP 服务：
 
-- **命令（`command`）**：`<LBT_MCP_HOME>\bin\lbt-mcp.exe`
+- Windows 上将 `command` 设为 `<LBT_MCP_HOME>\bin\lbt-mcp.exe`，macOS 和 Linux 上设为 `<LBT_MCP_HOME>/bin/lbt-mcp`。
 - **参数（`args`）**：`["serve"]`
 - **环境变量（`env`）**：
   - `LADYBUG_TOOLS_GARDENS_ROOT`：Garden 根目录（默认 `%USERPROFILE%\Gardens`，位于 `<LBT_MCP_HOME>` 之外）
@@ -337,10 +354,10 @@ OpenCode 等客户端的 Skill 路径指向实际存放目录。
 }
 ```
 
-`lbt-mcp serve` 通过 MCP 资源 `skill://ladybug-tools/SKILL.md` 提供内置的 `ladybug-tools` Agent Skill。支持从磁盘加载 Skill 的客户端可使用 Windows 离线安装包提供的目录。
+`lbt-mcp serve` 通过 MCP 资源 `skill://ladybug-tools/SKILL.md` 提供内置的 `ladybug-tools` Agent Skill。支持从磁盘加载 Skill 的客户端可使用各平台离线包中的以下目录。
 
 ```text
-<LBT_MCP_HOME>\app\current\skills\ladybug-tools
+<LBT_MCP_HOME>/app/current/skills/ladybug-tools
 ```
 
 ## Web View 预览模式

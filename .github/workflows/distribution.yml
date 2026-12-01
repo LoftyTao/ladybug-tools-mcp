@@ -121,6 +121,10 @@ jobs:
                   "rune_viewer/Cargo.toml",
                   "vendor/rune/Cargo.toml",
                   "scripts/distribution/launcher/Cargo.toml",
+                  "scripts/distribution/build_posix_bundle.py",
+                  "scripts/distribution/offline_bundle.py",
+                  "scripts/distribution/runtime_manifest.posix.json",
+                  "scripts/distribution/radiance-headless.patch",
               }
               sdist_missing = sorted(sdist_required - sdist_rel)
               assert not sdist_missing, f"Missing {sdist_missing} in {sdists[0]}"
@@ -317,10 +321,9 @@ jobs:
             ${{ runner.temp }}/distribution 验收/doctor.json
           if-no-files-found: ignore
 
-  windows-offline-bundle:
+  offline-rune-web:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-    needs: [contract-tests]
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
@@ -328,24 +331,40 @@ jobs:
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build shared Rune web assets
+        shell: bash
+        run: |
+          ver=$(python3 -c "import tomllib; pkgs=tomllib.load(open('rune_viewer/Cargo.lock','rb'))['package']; print(next(p['version'] for p in pkgs if p['name']=='wasm-bindgen'))")
+          cargo install --locked wasm-bindgen-cli --version "$ver"
+          python3 scripts/build_rune_web.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: offline-rune-web
+          path: rune_viewer/target/web/
+          if-no-files-found: error
+
+  windows-offline-bundle:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: [contract-tests, offline-rune-web]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: actions/download-artifact@v8
+        with:
+          name: offline-rune-web
+          path: rune_viewer/target/web
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          python-version: '3.12'
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - name: Install matching wasm-bindgen-cli
-        shell: pwsh
-        run: |
-          $ver = uv run --no-project --python 3.12 python -c "import tomllib; pkgs=tomllib.load(open('rune_viewer/Cargo.lock','rb'))['package']; print(next(p['version'] for p in pkgs if p['name']=='wasm-bindgen'))"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $current = if (Get-Command wasm-bindgen -ErrorAction SilentlyContinue) {
-            wasm-bindgen --version
-          }
-          if ($current -ne "wasm-bindgen $ver") {
-            cargo install --locked wasm-bindgen-cli --version $ver
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
         run: |
@@ -398,6 +417,69 @@ jobs:
           path: dist/windows-offline/*
           if-no-files-found: error
 
+  posix-offline-bundle:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: [build, contract-tests, offline-rune-web]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: macos-15
+            platform: osx-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: distributions-${{ matrix.os }}
+          path: wheels
+      - uses: actions/download-artifact@v8
+        with:
+          name: offline-rune-web
+          path: rune-web
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux simulation and graphics libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libglu1-mesa libxkbcommon0 libwayland-client0 libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri libosmesa6
+      - name: Build offline archive from the platform wheel
+        run: uv run --no-project --python 3.12 python scripts/distribution/build_posix_bundle.py --wheel wheels/*.whl --web-dir rune-web
+      - name: Verify the extracted archive with the bundled interpreter and engines
+        shell: bash
+        run: |
+          set -eo pipefail
+          archive=(dist/posix-offline/*-${{ matrix.platform }}.tar.gz)
+          dir="$RUNNER_TEMP/installed"
+          mkdir -p "$dir" "$RUNNER_TEMP/offline-profile"
+          tar -xzf "${archive[0]}" -C "$dir"
+          bundle="$dir/$(basename "${archive[0]}" .tar.gz)"
+          export HOME="$RUNNER_TEMP/offline-profile"
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+          cd "$HOME"
+          "$bundle/bin/lbt-mcp" runtime sync --gardens "$HOME/Gardens 验收"
+          "$bundle/bin/lbt-mcp" doctor --smoke > doctor.json || { cat doctor.json; exit 1; }
+          "$bundle"/app/releases/*/venv/bin/python -I "$GITHUB_WORKSPACE/scripts/distribution/smoke_posix_bundle.py" "$bundle" doctor.json
+      - name: Record archive checksum
+        run: cd dist/posix-offline && shasum -a 256 *.tar.gz > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: offline-${{ matrix.platform }}
+          path: dist/posix-offline/
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: offline-evidence-${{ matrix.platform }}
+          path: ${{ runner.temp }}/offline-profile/doctor.json
+          if-no-files-found: ignore
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [contract-tests, build, test]
@@ -420,7 +502,7 @@ jobs:
 
   github-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [contract-tests, test, windows-offline-bundle]
+    needs: [contract-tests, test, windows-offline-bundle, posix-offline-bundle]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -434,6 +516,14 @@ jobs:
         with:
           name: windows-offline-bundle
           path: windows-offline
+      - uses: actions/download-artifact@v8
+        with:
+          name: offline-linux-x64
+          path: offline-linux-x64
+      - uses: actions/download-artifact@v8
+        with:
+          name: offline-osx-arm64
+          path: offline-osx-arm64
       - name: Verify checksums and publish release assets
         shell: bash
         env:
@@ -442,6 +532,10 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           (cd windows-offline && tr -d '\r' < SHA256SUMS.txt | sha256sum --check -)
           mkdir release
+          for platform in linux-x64 osx-arm64; do
+            (cd "offline-$platform" && sha256sum --check SHA256SUMS.txt)
+            cp "offline-$platform/lbt-mcp-${version}-$platform.tar.gz" release/
+          done
           cp distributions/*.whl distributions/*.tar.gz release/
           cp "windows-offline/lbt-mcp-${version}-win-x64-setup.exe" \
              "windows-offline/lbt-mcp-${version}-win-x64-urbanopt.lbtpack" \

@@ -230,29 +230,29 @@ fn resolve_under_home(home: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn python_exe_name() -> &'static str {
+fn base_interpreter() -> &'static str {
     if cfg!(windows) {
         "python.exe"
     } else {
-        "python"
+        "bin/python3"
     }
 }
 
 fn find_bundled_python_home(home: &Path, meta: &BTreeMap<String, JsonVal>) -> Option<PathBuf> {
     if let Some(raw) = get_str_field(meta, "python_home") {
         let candidate = resolve_under_home(home, raw);
-        if candidate.join(python_exe_name()).is_file() {
+        if candidate.join(base_interpreter()).is_file() {
             return Some(candidate);
         }
     }
     let py_root = home.join("runtimes").join("python");
-    if py_root.join(python_exe_name()).is_file() {
+    if py_root.join(base_interpreter()).is_file() {
         return Some(py_root);
     }
     if let Ok(entries) = fs::read_dir(&py_root) {
         let mut candidates: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|item| item.path()))
-            .filter(|p| p.is_dir() && p.join(python_exe_name()).is_file())
+            .filter(|p| p.is_dir() && p.join(base_interpreter()).is_file())
             .collect();
         candidates.sort();
         if let Some(first) = candidates.into_iter().next() {
@@ -288,12 +288,12 @@ fn ensure_relocated_pyvenv_cfg(home: &Path, python_path: &Path, meta: &BTreeMap<
     let Some(target_py_home) = find_bundled_python_home(home, meta) else {
         return;
     };
-    let target_py_exe = target_py_home.join(python_exe_name());
+    let target_py_exe = target_py_home.join(base_interpreter());
     let Ok(content) = fs::read_to_string(&cfg_path) else {
         return;
     };
 
-    let target_home_str = target_py_home.to_string_lossy().into_owned();
+    let target_home_str = target_py_exe.parent().unwrap().to_string_lossy().into_owned();
     let target_exe_str = target_py_exe.to_string_lossy().into_owned();
 
     let mut changed = false;
@@ -336,7 +336,7 @@ fn ensure_relocated_pyvenv_cfg(home: &Path, python_path: &Path, meta: &BTreeMap<
 
     let mut updated = lines.join("\n");
     updated.push('\n');
-    let tmp_path = venv_dir.join(".pyvenv.cfg.tmp");
+    let tmp_path = venv_dir.join(format!(".pyvenv.cfg.{}.tmp", std::process::id()));
     if let Ok(mut file) = fs::File::create(&tmp_path) {
         if file.write_all(updated.as_bytes()).is_ok() && file.sync_all().is_ok() {
             drop(file);
@@ -417,6 +417,19 @@ fn run() -> Result<i32, String> {
     cmd.env("PYTHONNOUSERSITE", "1");
     cmd.env_remove("PYTHONHOME");
 
+    #[cfg(unix)]
+    if let Some(scripts_dir) = python.parent() {
+        let dotnet = home.join("runtimes").join("dotnet");
+        let mut paths = vec![scripts_dir.to_path_buf()];
+        if dotnet.join("dotnet").is_file() {
+            cmd.env("DOTNET_ROOT", &dotnet);
+            cmd.env(if cfg!(target_arch = "aarch64") { "DOTNET_ROOT_ARM64" } else { "DOTNET_ROOT_X64" }, &dotnet);
+            paths.push(dotnet);
+        }
+        paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+        cmd.env("PATH", env::join_paths(paths).map_err(|e| e.to_string())?);
+    }
+
     let has_installation_env = env::var_os("LADYBUG_TOOLS_MCP_INSTALLATION")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
@@ -427,10 +440,16 @@ fn run() -> Result<i32, String> {
         );
     }
 
-    let status = cmd
-        .status()
-        .map_err(|e| format!("failed to spawn {}: {e}", python.to_string_lossy()))?;
-    Ok(status.code().unwrap_or(1))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(format!("failed to exec {}: {}", python.display(), cmd.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status().map_err(|e| format!("failed to spawn {}: {e}", python.display()))?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 fn main() -> ExitCode {

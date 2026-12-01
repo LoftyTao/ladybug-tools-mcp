@@ -1,5 +1,8 @@
 include LICENSE
 include requirements.in requirements.txt
+include scripts/build_rune_web.py
+include scripts/distribution/build_*bundle.py scripts/distribution/offline_bundle.py scripts/distribution/runtime_manifest.*.json
+include scripts/distribution/lbt_mcp_windows.iss scripts/distribution/generate_licenses.py scripts/distribution/build_corresponding_source.py scripts/distribution/radiance-headless.patch
 recursive-include .agents/skills/ladybug-tools *
 recursive-include licenses *
 recursive-include rune_viewer *

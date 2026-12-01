@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,7 @@ from garden.ladybug_tools_config import (
 )
 import ladybug_tools_mcp_cli
 from ladybug_tools_mcp.runtime_home import (
+    _pack_platform,
     default_home_dir,
     install_pack,
     is_ascii_space_free,
@@ -157,7 +159,7 @@ def _build_lbtpack(
     *,
     name: str = "urbanopt",
     version: str = "1.4.0-rc1",
-    platform_name: str = "win-x64",
+    platform_name: str | None = None,
     compatible_openstudio: str = "3.11.0",
     runtime_updates: dict[str, str] | None = None,
     corrupt_sha_for: str | None = None,
@@ -186,7 +188,7 @@ def _build_lbtpack(
             "schema_version": 1,
             "name": name,
             "version": version,
-            "platform": platform_name,
+            "platform": platform_name or _pack_platform(),
             "compatible_openstudio": compatible_openstudio,
             "runtime_updates": runtime_updates if runtime_updates is not None else {},
             "files": manifest_files,
@@ -204,8 +206,10 @@ def test_default_home_dir_and_ascii_space_safety(monkeypatch: pytest.MonkeyPatch
     assert default_home_dir() == Path(r"D:\CustomHome\lbt-mcp").resolve()
 
     monkeypatch.delenv("LADYBUG_TOOLS_MCP_HOME", raising=False)
-    monkeypatch.setattr(os, "name", "nt")
-    monkeypatch.setattr(sys, "platform", "win32")
+    if os.name != "nt":
+        monkeypatch.setenv("XDG_DATA_HOME", "/tmp/lbt-data")
+        assert default_home_dir() == Path("/tmp/lbt-data/lbt-mcp")
+        return
 
     monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\Alice\AppData\Local")
     assert default_home_dir() == Path(r"C:\Users\Alice\AppData\Local\lbt-mcp")
@@ -262,7 +266,8 @@ def test_sync_sdk_configs_pyvenv_relocation_and_installation_records(
 
     # Verify pyvenv.cfg relocated to <home>\runtimes\python\3.12.16.
     pyvenv_text = (layout["venv_dir"] / "pyvenv.cfg").read_text(encoding="utf-8")
-    assert f"home = {layout['py_home'].resolve()}" in pyvenv_text
+    base_bin = layout["py_home"] if os.name == "nt" else layout["py_home"] / "bin"
+    assert f"home = {base_bin.resolve()}" in pyvenv_text
     assert f"executable = {(layout['py_home'] / ('python.exe' if os.name == 'nt' else 'bin/python3')).resolve()}" in pyvenv_text
     assert (home / "app" / "current" / "skills" / "ladybug-tools" / "SKILL.md").is_file()
     # Verify OpenStudio C# DLLs are hardlinked into Ironbug dir.
@@ -693,7 +698,8 @@ def test_doctor_smoke_probes_with_and_without_urbanopt(
                 return SimpleNamespace(returncode=1, stdout="", stderr="Usage: evalglare [-v] picfile\n")
             return SimpleNamespace(returncode=1, stdout="evalglare 2.10 release 25.06.2020 by EPFL\n", stderr="")
         if "ironbugbridge" in exe_name:
-            return SimpleNamespace(returncode=0, stdout='{"id":"health","ok":true,"result":{"ok":true}}\n', stderr="")
+            health = {"id": "health", "ok": True, "result": {"ironbug_dir": "a" * 600, "ok": True}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(health) + "\n", stderr="")
         if "rune" in exe_name:
             return SimpleNamespace(returncode=0, stdout="lbt-rune-viewer 0.1.0 (protocol v1)\n", stderr="")
         if "bundle" in exe_name:
@@ -716,6 +722,7 @@ def test_doctor_smoke_probes_with_and_without_urbanopt(
     assert probes["rtrace"]["ok"] is True
     assert probes["evalglare"]["ok"] is True
     assert probes["ironbug_bridge"]["ok"] is True
+    assert len(probes["ironbug_bridge"]["output"]) == 500
     assert probes["lbt_rune_viewer"]["ok"] is True
     assert probes["urbanopt"]["skipped"] is True
 
@@ -811,8 +818,11 @@ def test_cli_removed_client_presets_and_subcommands(
 
 def test_rust_launcher_spawns_isolated_cli_with_zero_stdout_noise(tmp_path: Path) -> None:
     exe_name = "lbt-mcp.exe" if os.name == "nt" else "lbt-mcp"
-    launcher_bin = _REPO_ROOT / "scripts" / "distribution" / "launcher" / "target" / "release" / exe_name
-    assert launcher_bin.is_file(), f"Missing built Rust launcher: {launcher_bin}"
+    manifest = _REPO_ROOT / "scripts/distribution/launcher/Cargo.toml"
+    target = tmp_path / "cargo-target"
+    subprocess.run(["cargo", "build", "--locked", "--release", "--manifest-path", manifest, "--target-dir", target],
+                   check=True)
+    launcher_bin = target / "release" / exe_name
 
     home = tmp_path / "home"
     (home / "bin").mkdir(parents=True)
@@ -822,7 +832,7 @@ def test_rust_launcher_spawns_isolated_cli_with_zero_stdout_noise(tmp_path: Path
     shutil.copy2(launcher_bin, installed_launcher)
 
     # 1. Point current.json at the active test Python (outside home -> repo .venv/pyvenv.cfg stays untouched).
-    py_exe = Path(sys.executable).resolve()
+    py_exe = Path(sys.executable).absolute()
     (home / "app" / "current.json").write_text(
         json.dumps(
             {
@@ -882,7 +892,10 @@ def test_rust_launcher_spawns_isolated_cli_with_zero_stdout_noise(tmp_path: Path
 
     venv_dir2 = home2 / "app" / "releases" / "1.2.3" / "venv"
     venv_py2 = venv_dir2 / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    shutil.copy2(py_exe, venv_py2)
+    if os.name == "nt":
+        shutil.copy2(py_exe, venv_py2)
+    else:
+        venv_py2.symlink_to(os.path.relpath(py_home2 / "bin/python3", venv_py2.parent))
     sp_link = venv_dir2 / ("Lib/site-packages" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
     sp_link.parent.mkdir(parents=True, exist_ok=True)
     src_sp = Path(sys.prefix) / ("Lib/site-packages" if os.name == "nt" else f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
@@ -921,7 +934,8 @@ def test_rust_launcher_spawns_isolated_cli_with_zero_stdout_noise(tmp_path: Path
     assert payload2["home"] == str(home2.resolve())
     assert payload2["state"] == str((home2 / "config" / "installation.json").resolve())
     relocated_cfg = (venv_dir2 / "pyvenv.cfg").read_text(encoding="utf-8")
-    assert f"home = {py_home2}" in relocated_cfg
+    base_bin = py_home2 if os.name == "nt" else py_home2 / "bin"
+    assert f"home = {base_bin}\n" in relocated_cfg
 
 
 def test_probe_command_does_not_hang_on_open_piped_stdin() -> None:
@@ -1230,7 +1244,8 @@ def test_ascii_temp_fallback_and_non_ascii_energy_staging(tmp_path: Path, monkey
             Path(cmd[out_idx]).write_text('{"eui": 12.3}', encoding="utf-8")
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(annual.os, "name", "nt")
+    # Exercise the Windows staging branch without changing pathlib's native path type.
+    monkeypatch.setattr(annual, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
     monkeypatch.setattr(annual.subprocess, "run", _fake_staged_run)
     rc_sim, rc_eui = annual._run_honeybee_energy_cli(
         model_path=cn_model,
@@ -1439,7 +1454,7 @@ def test_radiance_falsecolor_and_gif_use_relative_paths_and_shell_env(
 
     def _fake_shell(cmd: str, *, cwd: Path, tool_name: str) -> SimpleNamespace:
         captured.append((cmd, cwd, tool_name))
-        out_token = cmd.split(">", 1)[1].strip().strip('"')
+        out_token, = shlex.split(cmd.split(">", 1)[1])
         out_file = (cwd / out_token).resolve()
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_bytes(b"X" * 256)
@@ -1472,5 +1487,5 @@ def test_radiance_falsecolor_and_gif_use_relative_paths_and_shell_env(
     assert gif_cwd == garden_root
     assert "中文" not in gif_cmd and "验收" not in gif_cmd
     assert '"artifacts/radiance/images/room view.hdr"' in gif_cmd
-    assert '> "artifacts/radiance/my images/gif_out.gif"' in gif_cmd
+    assert shlex.split(gif_cmd.split(">", 1)[1]) == ["artifacts/radiance/my images/gif_out.gif"]
     assert '""' not in gif_cmd

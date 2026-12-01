@@ -1,0 +1,33 @@
+diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
+--- a/src/common/CMakeLists.txt
++++ b/src/common/CMakeLists.txt
+@@ -118,4 +118,4 @@
+-add_library(rgl
++add_library(rgl EXCLUDE_FROM_ALL
+   rgldomat.c
+   rglfile.c
+   rglinst.c
+diff --git a/src/util/CMakeLists.txt b/src/util/CMakeLists.txt
+--- a/src/util/CMakeLists.txt
++++ b/src/util/CMakeLists.txt
+@@ -106,5 +106,5 @@
+   set(OPENGL_LIBRARIES ${OPENGL_gl_LIBRARY} ${OPENGL_glu_LIBRARY})
+-else()
++elseif(X11_FOUND)
+   find_package(OpenGL REQUIRED)
+   include_directories(${OPENGL_INCLUDE_DIR})
+ endif()
+@@ -244,11 +244,13 @@
+     vinfo.csh
+   )
++  if(NOT BUILD_HEADLESS)
+   add_custom_target(trad ALL
+     COMMAND csh -f ${CMAKE_CURRENT_SOURCE_DIR}/tradinstall.csh ../../build/bin ../../build/lib
+   )
+   install(FILES
+     ${CMAKE_BINARY_DIR}/bin/trad
+     DESTINATION "bin"
+     PERMISSIONS OWNER_EXECUTE OWNER_WRITE OWNER_READ GROUP_EXECUTE GROUP_READ
+   )
++  endif()
+ endif()

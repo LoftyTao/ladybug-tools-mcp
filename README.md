@@ -132,6 +132,23 @@ District-scale Dragonfly URBANopt workflows use the separate **Optional URBANopt
 └── Gardens\                             # Default Gardens root (outside <LBT_MCP_HOME>, preserved on uninstall)
 ```
 
+### macOS and Linux offline archives
+
+The Distribution workflow builds `lbt-mcp-<version>-osx-arm64.tar.gz` for macOS 15 on Apple Silicon and `lbt-mcp-<version>-linux-x64.tar.gz` for Ubuntu 24.04 x86_64. Each archive includes Python 3.12 and its packages, OpenStudio, EnergyPlus, Radiance, Ironbug with a private .NET runtime, LBT Measures, Fairyfly/Gmsh, and the native and web Rune viewers. Manual workflow runs provide the archives as Actions artifacts. Tagged builds attach them to the release with SHA-256 checksums.
+
+Extract the archive into a fresh directory owned by your user. On Ubuntu, provision the system graphics libraries before going offline (`libglu1-mesa` for Gmsh and the Vulkan/Mesa driver and Wayland/XKB libraries for Rune). The following commands use the downloaded filename and keep projects in `~/Gardens`.
+
+```sh
+archive="$HOME/Downloads/lbt-mcp-<version>-<platform>.tar.gz"
+mkdir -p "$HOME/.local/share"
+tar -xzf "$archive" -C "$HOME/.local/share"
+lbt="$HOME/.local/share/$(basename "$archive" .tar.gz)/bin/lbt-mcp"
+"$lbt" runtime sync --gardens "$HOME/Gardens"
+"$lbt" doctor --smoke
+```
+
+Run `"$lbt" status` and copy the `launcher` path into the MCP client's `command` field. Set the arguments to `["serve"]`. After moving the installation, rerun `runtime sync` from its new location. For district simulations, macOS and Linux users can install the optional native URBANopt CLI separately. [URBANopt 1.4.0-rc1 installers](https://github.com/urbanopt/urbanopt-cli/releases/tag/v1.4.0.rc1)
+
 ### CLI Diagnostics, Runtime, Pack, and Flowerpot Commands
 
 Run `<LBT_MCP_HOME>\bin\lbt-mcp.exe` (or `lbt-mcp` inside a Python environment) for server execution, diagnostics, runtime management, optional packs, and Flowerpot integration:
@@ -154,7 +171,7 @@ Rhino 8 users on Windows can install Flowerpot with `lbt-mcp flowerpot install` 
 
 Garden version management requires Git on `PATH`. DES/Modelica requires GeoJSON Modelica Translator, ThermalNetwork, and the Modelica Buildings Library. OpenDSS requires an initialized Python environment for URBANopt. RNM and REopt require compatible local services.
 
-Windows x86_64 is the primary integrated offline platform. Linux x86_64 and macOS Apple Silicon run the same core MCP and unit/contract checks in CI from PyPI or source packages; Flowerpot retains a Windows Rhino/Grasshopper boundary, while Fairyfly/THERM uses the bundled cross-platform `pyHygroThermFEM-Fairyfly` C++20 solver and headless Gmsh Q4 mesher across Windows, Linux, and macOS (no external LBNL THERM installation required). See [GitHub Releases](https://github.com/LoftyTao/ladybug-tools-mcp/releases) and the [distribution workflow](https://github.com/LoftyTao/ladybug-tools-mcp/actions/workflows/distribution.yml) for published release evidence.
+Flowerpot targets Rhino/Grasshopper on Windows. Fairyfly/THERM uses the bundled C++20 solver and headless Gmsh Q4 mesher on all three platforms. The release workflow checks the installed Linux and macOS archives with the stdio MCP client and native engine probes. [Distribution workflow](https://github.com/LoftyTao/ladybug-tools-mcp/actions/workflows/distribution.yml)
 
 ### Simulation Runtimes
 
@@ -184,13 +201,13 @@ uv venv --python 3.12
 uv pip install --prerelease allow -e .
 ```
 
-Source wheel builds support `LBT_MCP_REQUIRE_HYGROTHERM_NATIVE=1`, `LBT_MCP_REQUIRE_IRONBUG_BRIDGE=1`, and `LBT_MCP_REQUIRE_RUNE_VIEWER=1`; the Windows offline installer and corresponding-source bundle are built via `scripts/distribution/build_windows_bundle.py` and `scripts/distribution/build_corresponding_source.py`.
+Source wheel builds support `LBT_MCP_REQUIRE_HYGROTHERM_NATIVE=1`, `LBT_MCP_REQUIRE_IRONBUG_BRIDGE=1`, and `LBT_MCP_REQUIRE_RUNE_VIEWER=1`. To build an offline archive on either supported Unix host, use Python 3.12, uv, Cargo and (on macOS) CMake and the Xcode command-line tools. Run `python3.12 scripts/distribution/build_posix_bundle.py --wheel dist/<native-wheel>.whl --web-dir rune_viewer/target/web` with the distribution wheel and the output of `scripts/build_rune_web.py`. The archive is written to `dist/posix-offline/`. Windows packaging and corresponding source use `scripts/distribution/build_windows_bundle.py` and `scripts/distribution/build_corresponding_source.py`.
 
 ## Agent Client Configuration Guide
 
 Configure your MCP client manually using the installed launcher and `serve` argument:
 
-- **Command**: `<LBT_MCP_HOME>\bin\lbt-mcp.exe`
+- Set `command` to `<LBT_MCP_HOME>\bin\lbt-mcp.exe` on Windows or `<LBT_MCP_HOME>/bin/lbt-mcp` on macOS and Linux.
 - **Args**: `["serve"]`
 - **Environment**:
   - `LADYBUG_TOOLS_GARDENS_ROOT`: your Gardens root directory (default `%USERPROFILE%\Gardens`, kept outside `<LBT_MCP_HOME>`)
@@ -336,10 +353,10 @@ For any standard stdio MCP client, configure `command`, `args`, and `env` as fol
 }
 ```
 
-`lbt-mcp serve` exposes the bundled `ladybug-tools` Agent Skill as the MCP resource `skill://ladybug-tools/SKILL.md`. Clients that load Skills from disk can use the directory installed by the Windows offline installer.
+`lbt-mcp serve` exposes the bundled `ladybug-tools` Agent Skill as the MCP resource `skill://ladybug-tools/SKILL.md`. Clients that load Skills from disk can use the following directory in each offline package.
 
 ```text
-<LBT_MCP_HOME>\app\current\skills\ladybug-tools
+<LBT_MCP_HOME>/app/current/skills/ladybug-tools
 ```
 
 ## Web View Mode

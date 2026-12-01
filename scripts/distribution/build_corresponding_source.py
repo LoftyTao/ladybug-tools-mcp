@@ -28,7 +28,6 @@ EXCLUDED_DIRS = {
     ".pytest_cache",
     ".ruff_cache",
     "__pycache__",
-    "build",
     "dist",
     "docs",
     "tests",
@@ -151,6 +150,11 @@ def _is_excluded(rel_posix: str) -> bool:
     parts = PurePosixPath(rel_posix).parts
     if any(part in EXCLUDED_DIRS for part in parts):
         return True
+    if "build" in parts:
+        # Rune's paint/build is a Rust source module. Other build trees hold local outputs.
+        parent = parts[:parts.index("build")]
+        if parent[:3] != ("vendor", "rune", "crates") or "src" not in parent:
+            return True
     name = parts[-1]
     if name in EXCLUDED_FILENAMES:
         return True
