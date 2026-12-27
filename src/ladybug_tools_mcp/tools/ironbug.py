@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import BaseModel, ConfigDict, Field
 
+from ladybug_tools_mcp.effects import LOCAL_MODIFY, LOCAL_WRITE, READ_ONLY
 from ladybug_tools_mcp.contracts import (
     BuildingModelTargetRef,
     BuildingObjectTargetRef,
@@ -15,7 +16,6 @@ from ladybug_tools_mcp.contracts import (
     MutationResultModel,
     PersistenceReceiptModel,
     ToolResultModel,
-    ValidationResultModel,
     dump_models,
     dump_target,
     validate_output,
@@ -155,12 +155,13 @@ class InspectSystemResult(IronbugToolResult):
     draft: dict[str, Any] | None = None
 
 
-class ValidateSystemResult(ValidationResultModel):
+class ValidateSystemResult(IronbugToolResult):
     """Output schema for IB_Validate_System."""
 
     valid: bool | None = None
     ready: bool | None = None
     target: IronbugModelTargetRef | None = None
+    model_target: dict[str, Any] | None = None
     ironbug_model_target: IronbugModelTargetRef | None = None
     errors: list[str] | None = None
     warnings: list[str] | None = None
@@ -171,9 +172,6 @@ class ValidateSystemResult(ValidationResultModel):
     system_summary: IronbugSystemSummary | None = None
     room_check: RoomPreconditionCheck | None = None
     forward_translator: ForwardTranslatorSummary | None = None
-    blocked: bool | None = None
-    missing: list[str] | None = None
-    details: dict[str, Any] | None = None
 
 
 class ApplyToModelResult(MutationResultModel):
@@ -197,6 +195,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="IB_Apply_To_Model",
+        annotations=LOCAL_MODIFY,
         description=(
             "Attach a validated official Ironbug IB_HVACSystem as DetailedHVAC on selected "
             "Honeybee Rooms (or Dragonfly Room2D/Story/Building hosts) and persist the updated model. "
@@ -204,7 +203,6 @@ def register(mcp: FastMCP) -> None:
             "system's thermal_zones."
         ),
         tags={"ironbug", "detailed-hvac", "hvac", "energy", "apply", "edit"},
-        annotations={"read_only_hint": False, "destructive_hint": False},
         timeout=60,
     )
     def ib_apply_to_model(
@@ -275,6 +273,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="IB_Configure_Loops",
+        annotations=LOCAL_MODIFY,
         description=(
             "Wire Ironbug components into thermal_zones, air_loops, plant_loops, "
             "vrf_systems, energy_management_system, and electric_load_center, then serialize "
@@ -282,7 +281,6 @@ def register(mcp: FastMCP) -> None:
             "plant branches use nested lists such as [['coil1'], ['coil2']]."
         ),
         tags={"ironbug", "detailed-hvac", "hvac", "author", "edit"},
-        annotations={"read_only_hint": False, "destructive_hint": False},
         timeout=30,
     )
     def ib_configure_loops(
@@ -410,6 +408,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="IB_Create_System",
+        annotations=LOCAL_WRITE,
         description=(
             "Initialize a new Garden-managed official Ironbug IB_HVACSystem specification under "
             "models/ironbug/<identifier>.json, instantiate a starter HVAC template "
@@ -419,7 +418,6 @@ def register(mcp: FastMCP) -> None:
             "and IB_Configure_Loops."
         ),
         tags={"ironbug", "detailed-hvac", "hvac", "author"},
-        annotations={"read_only_hint": False, "destructive_hint": False},
         timeout=20,
     )
     def ib_create_system(
@@ -496,13 +494,13 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="IB_Describe_Component",
+        annotations=READ_ONLY,
         description=(
             "Inspect official C# Ironbug IB_* component classes, returning constructor "
             "signatures, child wiring slots, and EnergyPlus FieldSet metadata with units, "
             "defaults, and choices. Set include_advanced=true for curve and advanced fields."
         ),
         tags={"ironbug", "detailed-hvac", "hvac", "inspect"},
-        annotations={"read_only_hint": True, "destructive_hint": False, "idempotent_hint": True},
         timeout=20,
     )
     def ib_describe_component(
@@ -533,13 +531,13 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="IB_Inspect_System",
+        annotations=READ_ONLY,
         description=(
             "Inspect a Garden-managed Ironbug IB_HVACSystem summary, loop counts, "
             "and components. Set include_draft=true to also include the editable "
             "component and loop draft JSON."
         ),
         tags={"ironbug", "detailed-hvac", "hvac", "inspect"},
-        annotations={"read_only_hint": True, "destructive_hint": False, "idempotent_hint": True},
         timeout=20,
     )
     def ib_inspect_system(
@@ -575,13 +573,13 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="IB_List_Components",
+        annotations=READ_ONLY,
         description=(
             "Search or browse official C# Ironbug.HVAC component classes by category or "
             "keyword, including English and common Chinese HVAC terms. Use discovered "
             "IB_* type names with IB_Describe_Component."
         ),
         tags={"ironbug", "detailed-hvac", "hvac", "search"},
-        annotations={"read_only_hint": True, "destructive_hint": False, "idempotent_hint": True},
         timeout=20,
     )
     def ib_list_components(
@@ -630,6 +628,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="IB_Upsert_Components",
+        annotations=LOCAL_MODIFY,
         description=(
             "Add, update, or remove typed Ironbug components in a system draft and "
             "serialize through C# Ironbug.HVAC. Reference child component IDs in "
@@ -637,7 +636,6 @@ def register(mcp: FastMCP) -> None:
             "TrackingID."
         ),
         tags={"ironbug", "detailed-hvac", "hvac", "author", "edit"},
-        annotations={"read_only_hint": False, "destructive_hint": False},
         timeout=30,
     )
     def ib_upsert_components(
@@ -692,6 +690,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="IB_Validate_System",
+        annotations=READ_ONLY,
         description=(
             "Compile and validate an Ironbug IB_HVACSystem in-memory via official C# "
             "SaveHVAC against OpenStudio. When a Honeybee model_target is provided (or base "
@@ -700,7 +699,6 @@ def register(mcp: FastMCP) -> None:
             "Run this before IB_Apply_To_Model."
         ),
         tags={"ironbug", "detailed-hvac", "hvac", "validate"},
-        annotations={"read_only_hint": True, "destructive_hint": False, "idempotent_hint": True},
         timeout=60,
     )
     def ib_validate_system(

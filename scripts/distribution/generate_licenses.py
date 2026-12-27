@@ -38,9 +38,9 @@ DEFAULT_VERSIONS: dict[str, str] = {
     "evalglare": "2.10",
     "ironbug": "1.26.1",
     "urbanopt": "1.4.0-rc1",
-    "gmsh": "4.15.2",
+    "gmsh": "5.0.0",
     "geos": "3.14.1",
-    "libraryfemtherm": "0.24.0",
+    "libraryfemtherm": "0.25.0",
     "lbt_measures": "0.3.3",
     "honeybee_openstudio_gem": "2.38.23",
     "newtonsoft_json": "13.0.3",
@@ -50,7 +50,7 @@ DEFAULT_VERSIONS: dict[str, str] = {
 
 DEFAULT_URLS: dict[str, str] = {
     "lbt_mcp_repo": "https://github.com/LoftyTao/ladybug-tools-mcp",
-    "gmsh_source": "https://gmsh.info/src/gmsh-4.15.2-source.tgz",
+    "gmsh_source": "https://gmsh.info/src/gmsh-5.0.0-source.tgz",
     "geos_source": "https://download.osgeo.org/geos/geos-3.14.1.tar.bz2",
     "ironbug_source": "https://github.com/MingboPeng/Ironbug/archive/refs/tags/v1.26.1.tar.gz",
     "dss_python_backend_repo": "https://github.com/dss-extensions/dss_python_backend",

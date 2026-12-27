@@ -5,7 +5,6 @@ use rune::compose::DeviceKey;
 use rune::render::KIND_EFFECT;
 use rune::{Compositor, Frame};
 
-use crate::engine::to_wgpu_render_state;
 use crate::state::ViewerState;
 
 /// Effect slot tag marking the main 3D viewport element in `ui::viewport_pane`.
@@ -78,7 +77,7 @@ impl Compositor<ViewerState> for BuildingCompositor {
 
         if let Some((w, h)) = viewport_px {
             let state = &f.rt.state;
-            let render_state = to_wgpu_render_state(&state.current_render_state());
+            let render_state = state.current_render_state();
             let camera = state.renderer.orbit_camera();
             cache
                 .engine

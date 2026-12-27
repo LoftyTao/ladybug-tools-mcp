@@ -257,7 +257,13 @@ def _cmd_serve(args) -> int:
     elif home_arg is not None:
         os.environ.setdefault("LADYBUG_TOOLS_MCP_HOME", str(resolve_home_dir(home_arg)))
 
-    from ladybug_tools_mcp.server import mcp
+    tool_mode = getattr(args, "tool_mode", None)
+    if tool_mode is None:
+        from ladybug_tools_mcp.server import mcp
+    else:
+        from ladybug_tools_mcp.server import create_mcp
+
+        mcp = create_mcp(tool_mode=tool_mode)
 
     mcp.run(show_banner=False)
     return 0
@@ -304,7 +310,6 @@ def _cmd_runtime_sync(args) -> dict:
     sync_res = sync_sdk_configs(
         home_dir,
         site_packages=args.site_packages,
-        gardens_root=args.gardens,
     )
 
     gh_assets_info = None
@@ -496,6 +501,9 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
 
     serve_p = subparsers.add_parser("serve", help="Run the stdio MCP server (default).")
+    serve_p.add_argument(
+        "--tool-mode", choices=("code", "native"), help="Code Mode (default) or native MCP tools. Overrides LBT_MCP_TOOL_MODE."
+    )
     serve_p.add_argument("--home", type=Path, help="Runtime home directory.")
     serve_p.add_argument("--state", type=Path, help="Installation record path.")
 

@@ -13,9 +13,8 @@ from honeybee_energy.hvac.heatcool import HVAC_TYPES_DICT as HEAT_COOL_TYPES
 from honeybee_energy.hvac.idealair import IdealAirSystem
 from honeybee_energy.shw import SHWSystem
 
-from garden.energy.programtypes import _schedule_from_input as _shared_schedule_from_input
-from ladybug_tools_mcp.contracts import make_report
-from garden.libraries.properties import save_garden_properties_library_object
+from garden.contracts import make_report
+from garden.energy._common import _save_library_result, _schedule_from_input
 
 
 @dataclass(frozen=True)
@@ -34,19 +33,6 @@ _TEMPLATES_BY_NORMALIZED = {
     template.system_type.replace("_", "").replace("-", "").lower(): template
     for template in _TEMPLATES
 }
-
-
-def _schedule_from_input(
-    data: dict[str, Any] | str | None,
-    *,
-    field_name: str,
-    garden_root: str | None = None,
-) -> Any:
-    return _shared_schedule_from_input(
-        data,
-        field_name=field_name,
-        garden_root=garden_root,
-    )
 
 
 def _alt_number_from_input(value: float | str | None, *, field_name: str) -> Any:
@@ -411,19 +397,12 @@ def create_shw_system(
             message=f"Created SHWSystem: {shw.identifier}",
         ),
     }
-    if garden_root:
-        saved = save_garden_properties_library_object(
-            garden_root=garden_root,
-            domain="honeybee_energy",
-            object_family="shw_system",
-            object_dict=object_dict,
-        )
-        result["target"] = saved["target"]
-        result["persistence_receipt"] = saved["persistence_receipt"]
-        result["summary_view"]["target"] = saved["target"]
-        if not return_object_dict:
-            result.pop("object_dict", None)
-    return result
+    return _save_library_result(
+        result,
+        garden_root=garden_root,
+        object_family="shw_system",
+        return_object_dict=return_object_dict,
+    )
 
 
 def create_ideal_air_system(
@@ -494,7 +473,6 @@ def create_ideal_air_system(
         hvac = IdealAirSystem(identifier, **kwargs)
     except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
         raise ValueError(f"Invalid IdealAirSystem input. {exc}") from exc
-    object_dict = hvac.to_dict()
     result = {
         "object_dict": hvac.to_dict(),
         "summary_view": {
@@ -508,19 +486,12 @@ def create_ideal_air_system(
             warnings=warnings,
         ),
     }
-    if garden_root:
-        saved = save_garden_properties_library_object(
-            garden_root=garden_root,
-            domain="honeybee_energy",
-            object_family="hvac",
-            object_dict=object_dict,
-        )
-        result["target"] = saved["target"]
-        result["persistence_receipt"] = saved["persistence_receipt"]
-        result["summary_view"]["target"] = saved["target"]
-        if not return_object_dict:
-            result.pop("object_dict", None)
-    return result
+    return _save_library_result(
+        result,
+        garden_root=garden_root,
+        object_family="hvac",
+        return_object_dict=return_object_dict,
+    )
 
 
 def search_hvac_templates(
@@ -634,45 +605,16 @@ def search_hvac_templates(
             message=f"Created {selected_template.system_type} HVAC: {hvac.identifier}",
         ),
     }
-    if garden_root:
-        saved = save_garden_properties_library_object(
-            garden_root=garden_root,
-            domain="honeybee_energy",
-            object_family="hvac",
-            object_dict=object_dict,
-        )
-        result["target"] = saved["target"]
-        result["persistence_receipt"] = saved["persistence_receipt"]
-        result["summary_view"]["target"] = saved["target"]
-        if not return_object_dict:
-            result.pop("object_dict", None)
-    return result
+    return _save_library_result(
+        result,
+        garden_root=garden_root,
+        object_family="hvac",
+        return_object_dict=return_object_dict,
+    )
 
 
 _IDEAL_AIR_ALIASES = {"idealairsystem", "idealair"}
 _SHW_ALIASES = {"shwsystem", "shw"}
-_IDEAL_AIR_FAMILIES = {"idealair", "ideal-air", "ideal_air"}
-_TEMPLATE_ONLY_FIELDS = (
-    "vintage",
-    "equipment_type",
-    "doas_availability_schedule",
-    "radiant_type",
-    "minimum_operation_time",
-    "switch_over_time",
-)
-_IDEAL_AIR_ONLY_FIELDS = (
-    "heating_air_temperature",
-    "cooling_air_temperature",
-    "heating_limit",
-    "cooling_limit",
-    "heating_availability",
-    "cooling_availability",
-)
-_SHW_ONLY_FIELDS = (
-    "heater_efficiency",
-    "ambient_condition",
-    "ambient_loss_coefficient",
-)
 
 
 def create_hvac_template(

@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION, LOCAL_MODIFY, LOCAL_WRITE, READ_ONLY
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     ArtifactTargetRef,
@@ -30,100 +31,12 @@ def _as_spec_list(value: list[dict[str, Any]] | dict[str, Any] | None) -> list[d
     return list(value)
 
 
-_HYGROTHERMAL_MATERIAL_KEYS = (
-    "moisture_storage_function",
-    "liquid_transport_suction",
-    "liquid_transport_redistribution",
-    "conductivity_moisture_dependent",
-    "conductivity_temperature_dependent",
-    "diffusion_moisture_dependent",
-    "enthalpy_temperature_dependent",
-    "reference_water_content",
-    "free_water_saturation",
-    "water_absorption_coefficient",
-    "drying_factor",
-    "typical_built_in_moisture",
-)
-
-
-def _resolve_fairyfly_material(material: Any) -> dict[str, Any]:
-    if isinstance(material, str):
-        from garden.fairyfly.model import coerce_fairyfly_material
-
-        return dict(coerce_fairyfly_material(material).to_dict())
-    if not isinstance(material, dict):
-        raise ValueError("Each shape's material must be a dictionary or material name string.")
-    if isinstance(material.get("object_dict"), dict):
-        material = material["object_dict"]
-    if material.get("type") and material.get("identifier"):
-        return material
-    if (
-        "material_name" in material
-        or "cavity_model" in material
-        or material.get("kind") in {"cavity", "hygrothermal"}
-        or material.get("type") == "HygrothermalMaterial"
-        or any(material.get(k) is not None for k in _HYGROTHERMAL_MATERIAL_KEYS)
-        or "energy_material" in material
-        or "hb_material_name" in material
-        or "hb_material_target" in material
-    ):
-        return material
-    if "conductivity" not in material:
-        raise ValueError(
-            "Inline Fairyfly shape material requires a Fairyfly material dict, material_name, "
-            "'conductivity' (SolidMaterial), 'cavity_model' (CavityMaterial), or HB-Energy source."
-        )
-    from garden.fairyfly.model import create_fairyfly_solid_material
-
-    created = create_fairyfly_solid_material(
-        name=str(material.get("name") or material.get("display_name") or "SolidMaterial"),
-        conductivity=float(material["conductivity"]),
-        emissivity=float(material.get("emissivity", 0.9)),
-        emissivity_back=(
-            float(material["emissivity_back"])
-            if material.get("emissivity_back") is not None
-            else None
-        ),
-        density=(
-            float(material["density"])
-            if material.get("density") is not None
-            else None
-        ),
-        porosity=(
-            float(material["porosity"])
-            if material.get("porosity") is not None
-            else None
-        ),
-        specific_heat=(
-            float(material["specific_heat"])
-            if material.get("specific_heat") is not None
-            else None
-        ),
-        vapor_diffusion_resistance=(
-            float(material["vapor_diffusion_resistance"])
-            if material.get("vapor_diffusion_resistance") is not None
-            else None
-        ),
-        reflectance=(
-            float(material["reflectance"])
-            if material.get("reflectance") is not None
-            else None
-        ),
-        transmittance=(
-            float(material["transmittance"])
-            if material.get("transmittance") is not None
-            else None
-        ),
-        rgb_color=material.get("rgb_color"),
-    )
-    return dict(created["object_dict"])
-
-
 def register(mcp: FastMCP) -> None:
     """Register fairyfly tools."""
 
     @mcp.tool(
         name="FF_Create_Model",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Fairyfly two-dimensional heat-transfer model in a Garden (empty, from 1D "
             "layers via Model.from_layers, or imported from FFJSON/FFpkl) and optionally set it as "
@@ -230,6 +143,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FF_Edit_Model",
+        annotations=LOCAL_MODIFY,
         description=(
             "Edit a Garden-backed Fairyfly Model: add or modify Shapes (supporting SolidMaterial, "
             "HygrothermalMaterial, CavityMaterial with CEN/NFRC/ISO15099/ISO15099Ventilated and Gas/PureGas, "
@@ -369,38 +283,14 @@ def register(mcp: FastMCP) -> None:
             import_fairyfly_therm_xml,
         )
 
-        resolved_shapes: list[dict[str, Any]] = []
-        for idx, spec in enumerate(shape_specs):
-            if not isinstance(spec, dict):
-                raise ValueError(f"Each shape entry must be a dictionary (index {idx}).")
-            if "material" not in spec or spec.get("material") is None:
-                raise ValueError(
-                    f"Shape entry at index {idx} is missing required 'material' field. "
-                    "Accepted shape fields: vertices_2d (required), material (required: Fairyfly dict, "
-                    "material_name, conductivity, cavity_model+gas, or HB-Energy source), "
-                    "plus optional name/display_name, holes_2d, plane, tolerance, rgb_color."
-                )
-            copied = dict(spec)
-            copied["material"] = _resolve_fairyfly_material(spec["material"])
-            resolved_shapes.append(copied)
-
-        resolved_edit_shapes: list[dict[str, Any]] = []
-        for spec in edit_shape_specs:
-            if not isinstance(spec, dict):
-                raise ValueError("Each edit_shapes entry must be a dictionary.")
-            copied = dict(spec)
-            if spec.get("material") is not None:
-                copied["material"] = _resolve_fairyfly_material(spec["material"])
-            resolved_edit_shapes.append(copied)
-
         result: dict[str, Any] | None = None
         if has_model_edits:
             result = edit_fairyfly_model_entities(
                 garden_root=garden_root,
                 model_target=dumped_model_target,
-                shapes=resolved_shapes or None,
+                shapes=shape_specs or None,
                 boundaries=boundary_specs or None,
-                edit_shapes=resolved_edit_shapes or None,
+                edit_shapes=edit_shape_specs or None,
                 edit_boundaries=edit_boundary_specs or None,
                 remove_shape_identifiers=remove_shape_identifiers,
                 remove_boundary_identifiers=remove_boundary_identifiers,
@@ -440,6 +330,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FF_Validate_Model",
+        annotations=READ_ONLY,
         description=(
             "Validate a Garden-backed Fairyfly Model with Fairyfly SDK checks. Returns "
             "validation_status through summary_view/report, compact issues, object counts, and "
@@ -473,6 +364,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FF_Start_Simulation",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Start an asynchronous Fairyfly 2D simulation using the bundled cross-platform "
             "pyHygroThermFEM-Fairyfly solver and headless Gmsh Q4 mesher (or set export_only=true "
@@ -582,6 +474,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FF_Read_Results",
+        annotations=LOCAL_WRITE,
         description=(
             "Read steady-state or transient Fairyfly/pyHygroThermFEM results from a THMZ file: "
             "U-Factor summaries, temperature, heat-flux magnitudes/vectors, relative humidity, "
@@ -589,8 +482,7 @@ def register(mcp: FastMCP) -> None:
             "thermal-bridge Psi-factor, transient_summary, or transient_series time histories. "
             "Poll GD_Poll_Run after FF_Start_Simulation before reading from a run_target."
         ),
-        tags={"fairyfly", "therm", "result", "u-factor", "temperature", "humidity", "transient"},
-        annotations={"readOnlyHint": True},
+        tags={"fairyfly", "therm", "thermal-bridge", "result", "u-factor", "temperature", "humidity", "transient"},
         timeout=30,
     )
     def read_fairyfly_results(
@@ -800,6 +692,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FF_To_Visualization_Set",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Ladybug Display VisualizationSet from a Garden Fairyfly model "
             "(source_kind='model') or completed steady-state/transient temperature, heat-flux, "

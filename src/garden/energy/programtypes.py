@@ -8,7 +8,6 @@ from typing import Any, TypeVar
 from honeybee_energy.construction.opaque import OpaqueConstruction
 from honeybee_energy.internalmass import InternalMass
 from honeybee_energy.lib.programtypes import program_type_by_identifier
-from honeybee_energy.lib.schedules import schedule_by_identifier
 from honeybee_energy.load.equipment import ElectricEquipment, GasEquipment
 from honeybee_energy.load.hotwater import ServiceHotWater
 from honeybee_energy.load.infiltration import Infiltration
@@ -18,9 +17,7 @@ from honeybee_energy.load.process import Process
 from honeybee_energy.load.setpoint import Setpoint
 from honeybee_energy.load.ventilation import Ventilation
 from honeybee_energy.programtype import ProgramType
-from honeybee_energy.schedule.dictutil import dict_to_schedule
 from honeybee_energy.schedule.day import ScheduleDay
-from honeybee_energy.schedule.fixedinterval import ScheduleFixedInterval
 from honeybee_energy.schedule.ruleset import ScheduleRuleset
 
 try:
@@ -28,13 +25,15 @@ try:
 except ImportError:
     ExhaustAir = None  # type: ignore[assignment]
 
-from ladybug_tools_mcp.contracts import make_report
-from garden.libraries.properties import (
-    get_garden_properties_library_object,
-    save_garden_properties_library_object,
+from garden.energy._common import (
+    EnergySchedule,
+    _library_object_dict_from_target as _shared_library_object_dict_from_target,
+    _result,
+    _save_library_result,
+    _schedule_from_input,
 )
+from garden.libraries.properties import get_garden_properties_library_object
 
-EnergySchedule = ScheduleRuleset | ScheduleFixedInterval
 _PROGRAM_TYPE_HAS_EXHAUST = "exhaust" in inspect.signature(ProgramType.__init__).parameters
 LoadT = TypeVar(
     "LoadT",
@@ -58,57 +57,14 @@ def _library_object_dict_from_target(
     domain: str,
     object_family: str,
 ) -> Any:
-    if not isinstance(data, dict) or data.get("target_type") != "garden_properties_library_object":
-        return data
-    if garden_root is None:
-        raise ValueError(f"{field_name} target requires garden_root.")
-    if data.get("domain") != domain or data.get("object_family") != object_family:
-        raise ValueError(f"{field_name} target must reference {domain}:{object_family}.")
-    if not isinstance(data.get("path"), str) or not data.get("path"):
-        raise ValueError(f"{field_name} target requires a Garden-relative path.")
-    return get_garden_properties_library_object(
-        garden_root=garden_root,
-        target=data,
-    )["object_dict"]
-
-
-def _schedule_from_input(
-    data: dict[str, Any] | str | None,
-    *,
-    field_name: str,
-    garden_root: str | None = None,
-) -> EnergySchedule | None:
-    data = _library_object_dict_from_target(
+    return _shared_library_object_dict_from_target(
         garden_root=garden_root,
         data=data,
         field_name=field_name,
-        domain="honeybee_energy",
-        object_family="schedule",
+        domain=domain,
+        object_family=object_family,
+        require_path=True,
     )
-    if data is None:
-        return None
-    if isinstance(data, dict) and "type" not in data and isinstance(data.get("identifier"), str):
-        data = data["identifier"]
-    try:
-        if isinstance(data, str):
-            try:
-                return schedule_by_identifier(data)
-            except Exception:
-                if garden_root is not None:
-                    return dict_to_schedule(
-                        get_garden_properties_library_object(
-                            garden_root=garden_root,
-                            domain="honeybee_energy",
-                            object_family="schedule",
-                            identifier=data,
-                        )["object_dict"]
-                    )
-                raise
-        if isinstance(data, dict):
-            return dict_to_schedule(data)
-    except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
-        raise ValueError(f"{field_name} must be a valid Honeybee Energy schedule. {exc}") from exc
-    raise ValueError(f"{field_name} must be a schedule dict or library identifier.")
 
 
 def _schedule_type_limit_identifier(schedule: EnergySchedule | None) -> str | None:
@@ -544,39 +500,6 @@ def _program_type_summary(program_type: ProgramType) -> dict[str, Any]:
         exhaust = getattr(program_type, "exhaust")
         summary["exhaust"] = exhaust.identifier if exhaust else None
     return summary
-
-
-def _result(object_dict: dict[str, Any], summary_view: dict[str, Any], message: str) -> dict[str, Any]:
-    return {
-        "object_dict": object_dict,
-        "summary_view": summary_view,
-        "report": make_report(status="ok", message=message),
-    }
-
-
-def _save_library_result(
-    result: dict[str, Any],
-    *,
-    garden_root: str | None,
-    object_family: str,
-    ready_for: str,
-    return_object_dict: bool,
-) -> dict[str, Any]:
-    if not garden_root:
-        return result
-    saved = save_garden_properties_library_object(
-        garden_root=garden_root,
-        domain="honeybee_energy",
-        object_family=object_family,
-        object_dict=result["object_dict"],
-    )
-    result["target"] = saved["target"]
-    result["persistence_receipt"] = saved["persistence_receipt"]
-    result["summary_view"]["target"] = saved["target"]
-    result["summary_view"]["ready_for"] = ready_for
-    if not return_object_dict:
-        result.pop("object_dict", None)
-    return result
 
 
 def create_people(

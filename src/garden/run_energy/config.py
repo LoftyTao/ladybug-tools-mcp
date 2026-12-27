@@ -12,8 +12,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from honeybee_energy.config import folders as energy_folders
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 from garden.manifest import GardenManifest, garden_lock
 from garden.paths import resolve_contained_path, to_posix_relative
 
@@ -73,76 +72,6 @@ def parse_epw_location_metadata(epw_path: Path) -> dict[str, str | None]:
         "station": parts[1] or None,
         "epw_source": parts[4] or None,
         "wmo_station": parts[5] or None,
-    }
-
-
-def _existing_path(value: str | None) -> dict[str, Any]:
-    exists = bool(value and Path(value).expanduser().exists())
-    return {"path": value, "exists": exists}
-
-
-def _version_value(getter) -> str | None:
-    try:
-        return getter()
-    except Exception:
-        return None
-
-
-def _engine_record(name: str, path: str | None, exe: str | None, version_getter) -> dict[str, Any]:
-    record = {
-        "name": name,
-        "path": path,
-        "path_exists": bool(path and Path(path).expanduser().is_dir()),
-        "exe": exe,
-        "exe_exists": bool(exe and Path(exe).expanduser().is_file()),
-    }
-    version = _version_value(version_getter)
-    if version:
-        record["version"] = version
-    return record
-
-
-def get_energy_simulation_config() -> dict[str, Any]:
-    """Return local Ladybug Tools SDK configuration for Energy simulation."""
-    engines = {
-        "openstudio": _engine_record(
-            "openstudio",
-            energy_folders.openstudio_path,
-            energy_folders.openstudio_exe,
-            lambda: energy_folders.openstudio_version_str,
-        ),
-        "energyplus": _engine_record(
-            "energyplus",
-            energy_folders.energyplus_path,
-            energy_folders.energyplus_exe,
-            lambda: energy_folders.energyplus_version_str,
-        ),
-    }
-    measures = {
-        "lbt_measures_path": _existing_path(energy_folders.lbt_measures_path),
-        "openstudio_results_measure_path": _existing_path(
-            energy_folders.openstudio_results_measure_path
-        ),
-        "honeybee_openstudio_gem_path": _existing_path(
-            energy_folders.honeybee_openstudio_gem_path
-        ),
-    }
-    weather = {
-        "managed_by": "garden",
-        "weather_dir": "imports/weather",
-        "target_type": WEATHER_TARGET_TYPE,
-        "external_source_url": "https://climate.onebuilding.org/",
-    }
-    return {
-        "summary_view": {
-            "weather": weather,
-            "engines": engines,
-            "measures": measures,
-        },
-        "report": make_report(
-            status="ok",
-            message="Energy simulation SDK configuration returned.",
-        ),
     }
 
 

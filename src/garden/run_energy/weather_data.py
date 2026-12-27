@@ -14,7 +14,7 @@ from ladybug.epw import EPW
 from ladybug.header import Header
 from ladybug.psychrometrics import wet_bulb_from_db_rh
 
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 from garden.analysis_period import analysis_period_from_input, analysis_period_summary
 from garden.data_collection import save_data_collection
 from garden.manifest import GardenManifest

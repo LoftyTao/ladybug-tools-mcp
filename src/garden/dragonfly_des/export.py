@@ -25,7 +25,7 @@ from garden.paths import (
     windows_path_key,
 )
 from garden.run_ledger import serialized_run_start
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 
 from .authoring import load_des_object
 

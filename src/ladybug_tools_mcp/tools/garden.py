@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import LOCAL_MODIFY, LOCAL_WRITE, READ_ONLY
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     BuildingModelTargetRef,
@@ -64,10 +65,12 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Cancel_Run",
+        annotations=LOCAL_MODIFY,
         description=(
             "Cancel a queued or running Garden simulation across any domain, terminate its "
             "background worker process (and child process tree on Windows) if active, and mark "
-            "the run ledger as cancelled. Pass run_target or run_id (optionally with domain/recipe)."
+            "the ledger as cancelled only after termination succeeds. Check cancelled and report.status. "
+            "Pass run_target or run_id (optionally with domain/recipe)."
         ),
         tags={
             "cancel",
@@ -75,7 +78,6 @@ def register(mcp: FastMCP) -> None:
             "run",
             "runtime",
         },
-        annotations={"destructiveHint": True},
         timeout=30,
     )
     def cancel_garden_run(
@@ -129,6 +131,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Cleanup_Workspace",
+        annotations=LOCAL_MODIFY,
         description=(
             "Remove selected non-authoring Garden workspace directories such as tmp, artifacts, "
             "flowerpots, payloads, imports, or runs. A later workflow recreates its directory "
@@ -143,7 +146,6 @@ def register(mcp: FastMCP) -> None:
             "workspace",
             "maintenance",
         },
-        annotations={"destructiveHint": True},
         timeout=30,
     )
     def cleanup_garden_workspace(
@@ -186,6 +188,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Create",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Ladybug Tools Garden project workspace with garden.json and a Garden-local .gitignore policy. "
             "When Git is available on PATH, the tool also initializes the Garden-local .git repository by default. "
@@ -222,15 +225,6 @@ def register(mcp: FastMCP) -> None:
             str | None,
             Field(description="Optional Garden description text stored in garden.json."),
         ] = None,
-        overwrite: Annotated[
-            bool,
-            Field(
-                description=(
-                    "Optional create-tool hygiene flag. Existing Gardens are reused idempotently; "
-                    "overwrite does not delete garden.json, models, libraries, or artifacts."
-                )
-            ),
-        ] = False,
     ) -> MutationResultModel:
         """Create a Garden and return its Garden target, summary, report, and receipt."""
         from garden.store import create_garden as create_garden_service
@@ -245,6 +239,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Export_Model_File",
+        annotations=LOCAL_WRITE,
         description=(
             "Export an explicit Garden Honeybee Model or Dragonfly Model target to "
             "a Garden-managed export artifact across energy, daylight, CAD, and geometry formats: "
@@ -364,6 +359,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Get",
+        annotations=READ_ONLY,
         description=(
             "Read a compact Garden manifest summary from an existing garden_root. Use this after "
             "GD_List or GD_Create to confirm the selected Garden exists, retrieve its "
@@ -377,7 +373,6 @@ def register(mcp: FastMCP) -> None:
             "summary",
             "check",
         },
-        annotations={"readOnlyHint": True},
         timeout=20,
     )
     def get_garden(
@@ -395,6 +390,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_List",
+        annotations=READ_ONLY,
         description=(
             "List existing Ladybug Tools Garden project workspaces by finding folders that contain garden.json. "
             "Use this when a user asks to find saved Gardens, choose a project workspace, or continue prior work. "
@@ -407,7 +403,6 @@ def register(mcp: FastMCP) -> None:
             "search",
             "workspace",
         },
-        annotations={"readOnlyHint": True},
         timeout=10,
     )
     def list_gardens(
@@ -447,6 +442,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_List_Artifacts",
+        annotations=READ_ONLY,
         description=(
             "List visualization, report, validation, export, weather, Radiance, THERM, UWG, and "
             "simulation-run artifacts recorded in a Garden manifest. Supports artifact_type aliases "
@@ -460,7 +456,6 @@ def register(mcp: FastMCP) -> None:
             "result",
             "search",
         },
-        annotations={"readOnlyHint": True},
         timeout=10,
     )
     def list_garden_artifacts(
@@ -514,6 +509,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_List_Models",
+        annotations=READ_ONLY,
         description=(
             "List registered Honeybee, Dragonfly, Fairyfly, and Ironbug model targets in a Garden, "
             "including HBJSON, DFJSON, FFJSON, and IBJSON authoring records. Use this to choose an "
@@ -530,7 +526,6 @@ def register(mcp: FastMCP) -> None:
             "fairyfly",
             "ironbug",
         },
-        annotations={"readOnlyHint": True},
         timeout=10,
     )
     def list_garden_models(
@@ -557,6 +552,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_List_Runs",
+        annotations=LOCAL_WRITE,
         description=(
             "List simulation run records across all or one Garden domain (energy, radiance, uwg, "
             "urbanopt, des, grid, fairyfly), sorted newest first. Returns matches carrying "
@@ -570,7 +566,6 @@ def register(mcp: FastMCP) -> None:
             "runtime",
             "search",
         },
-        annotations={"readOnlyHint": True},
         timeout=20,
     )
     def list_garden_runs(
@@ -612,6 +607,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Manage_Base_Model",
+        annotations=LOCAL_MODIFY,
         description=(
             "Read ('get'), select ('set'), or persist ('save') a Garden base model slot for "
             "Honeybee, Dragonfly, or Fairyfly. For action='get', omit domain to read all three slots "
@@ -702,6 +698,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Manage_Versions",
+        annotations=LOCAL_MODIFY,
         description=(
             "Inspect, list, create, or restore Git-backed Garden authoring-truth checkpoints "
             "(garden.json, models/, libraries/). Use action='status' to check dirty state, "
@@ -717,7 +714,6 @@ def register(mcp: FastMCP) -> None:
             "rollback",
             "version",
         },
-        annotations={"destructiveHint": True},
         timeout=30,
     )
     def manage_garden_versions(
@@ -823,6 +819,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Poll_Run",
+        annotations=LOCAL_WRITE,
         description=(
             "Poll one Garden simulation run across any domain (energy, radiance, uwg, urbanopt, "
             "des, grid, fairyfly). Optionally pass wait_seconds to block until queued/running "
@@ -837,7 +834,6 @@ def register(mcp: FastMCP) -> None:
             "run",
             "runtime",
         },
-        annotations={"readOnlyHint": True},
         timeout=330,
     )
     def poll_garden_run(
@@ -907,6 +903,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Read_Run_Logs",
+        annotations=LOCAL_WRITE,
         description=(
             "Read the tail of a run's background stdio or engine error log strictly inside its "
             "run_folder (searching background_stdio.log, recipe_stdio.log, uwg_stdio.log, "
@@ -920,7 +917,6 @@ def register(mcp: FastMCP) -> None:
             "run",
             "runtime",
         },
-        annotations={"readOnlyHint": True},
         timeout=20,
     )
     def read_garden_run_logs(

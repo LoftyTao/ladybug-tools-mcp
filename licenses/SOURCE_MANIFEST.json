@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "project": "lbt-mcp",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "license": "AGPL-3.0-only",
-  "corresponding_source_archive": "lbt-mcp-1.3.0-corresponding-source.tar.zst",
+  "corresponding_source_archive": "lbt-mcp-1.4.0-corresponding-source.tar.zst",
   "entries": [
     {
       "id": "ladybug-tools-mcp",
       "name": "ladybug-tools-mcp",
       "package_name": "lbt-mcp",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "license": "AGPL-3.0-only",
       "kind": "primary_application",
       "bundled_in_standard": true,
@@ -59,15 +59,15 @@
     {
       "id": "gmsh",
       "name": "Gmsh",
-      "version": "4.15.2",
+      "version": "5.0.0",
       "license": "GPL-2.0-or-later",
       "kind": "copyleft_binary_dependency",
       "bundled_in_standard": true,
       "requires_corresponding_source": true,
       "source_type": "upstream_tarball",
-      "source_url": "https://gmsh.info/src/gmsh-4.15.2-source.tgz",
-      "archive_name": "gmsh-4.15.2-source.tgz",
-      "sha256": "be3f66f225d27ba9fa014f07e83169285da8a051b0e8ab7103d88066b39bdd3e",
+      "source_url": "https://gmsh.info/src/gmsh-5.0.0-source.tgz",
+      "archive_name": "gmsh-5.0.0-source.tgz",
+      "sha256": "53c52947240ef56edd82ca568f82345a0b4b7814e6090bb473233dab32b56851",
       "binary_artifacts": [
         "site-packages/gmsh*",
         "gmsh-*.dll"

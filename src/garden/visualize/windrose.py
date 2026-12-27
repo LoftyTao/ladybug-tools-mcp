@@ -11,7 +11,7 @@ from ladybug.datatype.speed import Speed
 from ladybug.windrose import WindRose
 from ladybug_display.extension.windrose import wind_rose_to_vis_set
 
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 from garden.analysis_period import analysis_period_from_input, analysis_period_summary
 from garden.manifest import GardenManifest
 from garden.visualize.artifacts import coerce_legend_parameter, save_visualization_set
@@ -336,7 +336,4 @@ def windrose_to_visualization_set(
     return result
 
 
-wind_rose_to_visualization_set = windrose_to_visualization_set
-
-
-__all__ = ["windrose_to_visualization_set", "wind_rose_to_visualization_set"]
+__all__ = ["windrose_to_visualization_set"]

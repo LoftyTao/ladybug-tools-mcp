@@ -6,7 +6,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 from garden.manifest import GardenManifest
 from garden.paths import (
     DEFAULT_GARDENS_ROOT,
@@ -18,10 +18,9 @@ from garden.honeybee_core.model_io import (
     load_honeybee_model,
     save_honeybee_model,
 )
-from garden.honeybee_core.targets import normalize_honeybee_model_target
+from garden.model_io import resolve_garden_model_target
 from garden.dragonfly_core.model_io import (
     load_dragonfly_model,
-    normalize_dragonfly_model_target,
     save_dragonfly_model,
 )
 
@@ -348,22 +347,10 @@ def set_domain_base_model(
 ) -> dict[str, Any]:
     """Set the Garden base model target for one model domain."""
     garden_root_path = _resolve_garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_domain = str(domain or model_target.get("domain") or "").strip().lower()
-    _base_slot_name(resolved_domain)
-    if resolved_domain == "honeybee":
-        model_target = normalize_honeybee_model_target(model_target)
-    elif resolved_domain == "dragonfly":
-        model_target = normalize_dragonfly_model_target(model_target)
-    elif resolved_domain == "fairyfly":
-        from garden.fairyfly.model import normalize_fairyfly_model_target
-
-        model_target = normalize_fairyfly_model_target(model_target)
-    if model_target.get("domain") != resolved_domain:
-        raise ValueError("model_target domain must match the requested base domain.")
+    manifest, resolved_domain, model_target = resolve_garden_model_target(
+        garden_root_path, model_target, domain=domain
+    )
     _set_domain_base_model(manifest, resolved_domain, model_target)
-    if model_target not in manifest.models:
-        manifest.models.append(model_target)
     manifest.write(garden_root_path)
     receipt = make_persistence_receipt(
         status="persisted",
@@ -395,41 +382,70 @@ def set_domain_base_model(
     }
 
 
-def save_base_honeybee_model(
+def _save_domain_base_model(
     *,
     garden_root: str,
+    domain: str,
     message: str | None = None,
-    force: bool = False,
     name: str | None = None,
     indent: int | None = 2,
     included_prop: list[str] | None = None,
     triangulate_sub_faces: bool = False,
 ) -> dict[str, Any]:
-    """Save the current Honeybee base model back into Garden authoring truth."""
+    """Save the current base model for one domain back into Garden authoring truth."""
+    slot_name = _base_slot_name(domain)
+    domain_label = domain.title()
     garden_root_path = _resolve_garden_root(garden_root)
     manifest = GardenManifest.read(garden_root_path)
-    if not manifest.base_honeybee_model:
-        raise ValueError("Garden has no base Honeybee model to save.")
-    model = load_honeybee_model(garden_root_path, manifest.base_honeybee_model)
-    output_name = name or str(manifest.base_honeybee_model["model_identifier"])
-    model_target, persisted_path = save_honeybee_model(
-        garden_root_path,
-        manifest,
-        model,
-        name=output_name,
-        indent=indent,
-        included_prop=included_prop,
-        triangulate_sub_faces=triangulate_sub_faces,
-        set_base=True,
-    )
+    base_model = _domain_base_model(manifest, domain)
+    if not base_model:
+        raise ValueError(f"Garden has no base {domain_label} model to save.")
+    output_name = name or str(base_model["model_identifier"])
+    if domain == "honeybee":
+        model = load_honeybee_model(garden_root_path, base_model)
+        model_target, persisted_path = save_honeybee_model(
+            garden_root_path,
+            manifest,
+            model,
+            name=output_name,
+            indent=indent,
+            included_prop=included_prop,
+            triangulate_sub_faces=triangulate_sub_faces,
+            set_base=True,
+        )
+    elif domain == "dragonfly":
+        model = load_dragonfly_model(garden_root_path, base_model)
+        model_target, persisted_path = save_dragonfly_model(
+            garden_root_path,
+            manifest,
+            model,
+            name=output_name,
+            indent=indent,
+            included_prop=included_prop,
+            set_base=True,
+        )
+    else:
+        from garden.fairyfly.model import load_fairyfly_model, save_fairyfly_model
+
+        model = load_fairyfly_model(garden_root_path, base_model)
+        model_target, persisted_path = save_fairyfly_model(
+            garden_root_path,
+            manifest,
+            model,
+            name=output_name,
+            indent=indent,
+            set_base=True,
+        )
     receipt = make_persistence_receipt(
-        status="persisted" if force or model_target else "no_change",
+        status="persisted",
         garden_id=manifest.garden_id,
-        base_honeybee_model_changed=True,
+        base_honeybee_model_changed=domain == "honeybee",
+        base_dragonfly_model_changed=domain == "dragonfly",
+        base_fairyfly_model_changed=domain == "fairyfly",
         model_target=model_target,
         persisted_path=persisted_path,
         change_summary={
-            "operation": "save_base_honeybee_model",
+            "operation": f"save_{slot_name}",
             "message": message,
         },
     )
@@ -439,108 +455,10 @@ def save_base_honeybee_model(
         "persistence_receipt": receipt,
         "summary_view": {
             "garden_target": manifest.target(),
-            "base_honeybee_model": model_target,
+            slot_name: model_target,
             "message": message,
         },
-        "report": make_report(status="ok", message="Base Honeybee model saved."),
-    }
-
-
-def save_base_dragonfly_model(
-    *,
-    garden_root: str,
-    message: str | None = None,
-    force: bool = False,
-    name: str | None = None,
-    indent: int | None = 2,
-    included_prop: list[str] | None = None,
-) -> dict[str, Any]:
-    """Save the current Dragonfly base model back into Garden authoring truth."""
-    garden_root_path = _resolve_garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    if not manifest.base_dragonfly_model:
-        raise ValueError("Garden has no base Dragonfly model to save.")
-    model = load_dragonfly_model(garden_root_path, manifest.base_dragonfly_model)
-    output_name = name or str(manifest.base_dragonfly_model["model_identifier"])
-    model_target, persisted_path = save_dragonfly_model(
-        garden_root_path,
-        manifest,
-        model,
-        name=output_name,
-        indent=indent,
-        included_prop=included_prop,
-        set_base=True,
-    )
-    receipt = make_persistence_receipt(
-        status="persisted" if force or model_target else "no_change",
-        garden_id=manifest.garden_id,
-        base_dragonfly_model_changed=True,
-        model_target=model_target,
-        persisted_path=persisted_path,
-        change_summary={
-            "operation": "save_base_dragonfly_model",
-            "message": message,
-        },
-    )
-    return {
-        "target": model_target,
-        "model_target": model_target,
-        "persistence_receipt": receipt,
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "base_dragonfly_model": model_target,
-            "message": message,
-        },
-        "report": make_report(status="ok", message="Base Dragonfly model saved."),
-    }
-
-
-def save_base_fairyfly_model(
-    *,
-    garden_root: str,
-    message: str | None = None,
-    force: bool = False,
-    name: str | None = None,
-    indent: int | None = 2,
-) -> dict[str, Any]:
-    """Save the current Fairyfly base model back into Garden authoring truth."""
-    from garden.fairyfly.model import load_fairyfly_model, save_fairyfly_model
-
-    garden_root_path = _resolve_garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    if not manifest.base_fairyfly_model:
-        raise ValueError("Garden has no base Fairyfly model to save.")
-    model = load_fairyfly_model(garden_root_path, manifest.base_fairyfly_model)
-    output_name = name or str(manifest.base_fairyfly_model["model_identifier"])
-    model_target, persisted_path = save_fairyfly_model(
-        garden_root_path,
-        manifest,
-        model,
-        name=output_name,
-        indent=indent,
-        set_base=True,
-    )
-    receipt = make_persistence_receipt(
-        status="persisted" if force or model_target else "no_change",
-        garden_id=manifest.garden_id,
-        base_fairyfly_model_changed=True,
-        model_target=model_target,
-        persisted_path=persisted_path,
-        change_summary={
-            "operation": "save_base_fairyfly_model",
-            "message": message,
-        },
-    )
-    return {
-        "target": model_target,
-        "model_target": model_target,
-        "persistence_receipt": receipt,
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "base_fairyfly_model": model_target,
-            "message": message,
-        },
-        "report": make_report(status="ok", message="Base Fairyfly model saved."),
+        "report": make_report(status="ok", message=f"Base {domain_label} model saved."),
     }
 
 
@@ -745,34 +663,15 @@ def manage_base_model(
                 "Garden has multiple base models; pass domain='honeybee', 'dragonfly', or 'fairyfly'."
             )
 
-    if resolved_domain == "honeybee":
-        return save_base_honeybee_model(
-            garden_root=garden_root,
-            message=message,
-            force=force,
-            name=name,
-            indent=indent,
-            included_prop=included_prop,
-            triangulate_sub_faces=triangulate_sub_faces,
-        )
-    if resolved_domain == "dragonfly":
-        return save_base_dragonfly_model(
-            garden_root=garden_root,
-            message=message,
-            force=force,
-            name=name,
-            indent=indent,
-            included_prop=included_prop,
-        )
-    if resolved_domain == "fairyfly":
-        return save_base_fairyfly_model(
-            garden_root=garden_root,
-            message=message,
-            force=force,
-            name=name,
-            indent=indent,
-        )
-    raise ValueError("Base model domain must be 'honeybee', 'dragonfly', or 'fairyfly'.")
+    return _save_domain_base_model(
+        garden_root=garden_root,
+        domain=resolved_domain,
+        message=message,
+        name=name,
+        indent=indent,
+        included_prop=included_prop,
+        triangulate_sub_faces=triangulate_sub_faces,
+    )
 
 
 def get_base_honeybee_model(
@@ -794,17 +693,6 @@ def get_base_dragonfly_model(
     return _get_domain_base_model(
         garden_root=garden_root,
         domain="dragonfly",
-    )
-
-
-def get_base_fairyfly_model(
-    *,
-    garden_root: str,
-) -> dict[str, Any]:
-    """Read a Garden's base Fairyfly model target."""
-    return _get_domain_base_model(
-        garden_root=garden_root,
-        domain="fairyfly",
     )
 
 

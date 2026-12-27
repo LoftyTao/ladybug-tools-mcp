@@ -14,7 +14,7 @@ from honeybee.model import Model
 from honeybee.room import Room
 from ladybug_geometry.geometry3d.face import Face3D
 
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 from garden.honeybee_core.model_io import (
     load_honeybee_model,
     resolve_model_target,

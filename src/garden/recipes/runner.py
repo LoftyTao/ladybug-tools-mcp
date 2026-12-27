@@ -9,32 +9,25 @@ from typing import Any
 import lbt_recipes
 from lbt_recipes.recipe import Recipe
 
+from garden.contracts import make_report
 from garden.honeybee_core.model_io import load_honeybee_model, resolve_model_target
-from garden.manifest import GardenManifest, utc_now_iso
-from garden.paths import simulation_folder_name, to_posix_relative
+from garden.manifest import GardenManifest
+from garden.paths import require_garden_root
 from garden.radiance.run import (
-    RADIANCE_RUNS_DIR,
-    _RADIANCE_RUNS,
-    _clear_recipe_status_logs,
-    _garden_root,
-    _materialize_schedule_input,
-    _missing_outputs,
-    _normalize_grid_metrics,
-    _normalize_run_id,
-    _radiance_parameters_from_input,
-    _read_index,
-    _recipe_output_specs,
-    _resolve_sky_input,
-    _resolve_wea_path,
-    _run_response,
-    _run_target,
-    _submit_radiance_background,
-    _upsert_record,
-    _write_text_input,
+    launch_radiance_recipe_run,
+    materialize_schedule_input,
+    normalize_grid_metrics,
+    radiance_parameters_from_input,
+    recipe_output_specs,
+    resolve_sky_input,
+    resolve_wea_path,
+    write_text_input,
 )
 from garden.radiance.sky import _resolve_epw_path
 from garden.run_ledger import serialized_run_start
-from ladybug_tools_mcp.contracts import make_report
+
+_ENERGY_DOMAIN_RECIPES = frozenset({"annual-energy-use"})
+_DATA_COLLECTION_INPUT_KEYS = frozenset({"air-speed", "clo-value", "met-rate", "wind-speed"})
 
 
 def _installed_recipe_dirs() -> dict[str, Path]:
@@ -126,7 +119,7 @@ def _describe_recipe_obj(recipe: Recipe, *, recipe_name: str, is_external: bool)
         )
 
     outputs_meta: list[dict[str, Any]] = []
-    for spec in _recipe_output_specs(recipe_path if is_external else recipe_name):
+    for spec in recipe_output_specs(str(recipe_path) if is_external else recipe_name):
         from_ref = spec.get("from") or {}
         outputs_meta.append(
             {
@@ -249,6 +242,46 @@ def _resolve_ddy_input(
     return None
 
 
+def _dereference_sim_par(
+    *,
+    garden_root: Path,
+    sim_par: dict[str, Any] | str | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """Resolve sim_par into (sim_par_dict, simulation_parameter_target, file_or_raw_str)."""
+    if sim_par is None:
+        return None, None, None
+    if isinstance(sim_par, str):
+        p = Path(sim_par).expanduser()
+        if not p.is_absolute():
+            p = (garden_root / p).resolve()
+        if p.is_file():
+            p.relative_to(garden_root)
+            return json.loads(p.read_text(encoding="utf-8")), None, str(p)
+        return None, None, sim_par
+    if isinstance(sim_par, dict):
+        target_type = sim_par.get("target_type")
+        if target_type == "simulation_parameter":
+            from garden.run_energy.parameters import load_simulation_parameter
+
+            _, resolved_target, resolved_dict = load_simulation_parameter(
+                garden_root=garden_root,
+                simulation_parameter_target=sim_par,
+            )
+            return resolved_dict, resolved_target, None
+        if target_type == "garden_properties_library_object":
+            from garden.libraries.properties import get_garden_properties_library_object
+
+            resolved_dict = get_garden_properties_library_object(
+                garden_root=str(garden_root),
+                target=sim_par,
+            )["object_dict"]
+            return resolved_dict, None, None
+        if isinstance(sim_par.get("object_dict"), dict):
+            return sim_par["object_dict"], None, None
+        return sim_par, None, None
+    raise ValueError("sim_par must be a simulation_parameter target, dict, or file path.")
+
+
 def _materialize_sim_par(
     *,
     garden_root: Path,
@@ -257,29 +290,17 @@ def _materialize_sim_par(
 ) -> Any:
     if sim_par is None:
         return None
-    if isinstance(sim_par, str):
-        p = Path(sim_par).expanduser()
-        if not p.is_absolute():
-            p = (garden_root / p).resolve()
-        if p.is_file():
-            return str(p)
-        return sim_par
-    if isinstance(sim_par, dict):
-        if sim_par.get("target_type") == "garden_properties_library_object":
-            from garden.libraries.properties import get_garden_properties_library_object
-
-            sim_par = get_garden_properties_library_object(
-                garden_root=str(garden_root),
-                target=sim_par,
-            )["object_dict"]
-        elif isinstance(sim_par.get("object_dict"), dict):
-            sim_par = sim_par["object_dict"]
-        return _write_text_input(
+    resolved_dict, _, raw_str = _dereference_sim_par(
+        garden_root=garden_root,
+        sim_par=sim_par,
+    )
+    if resolved_dict is not None:
+        return write_text_input(
             run_dir,
             "simulation_parameter.json",
-            json.dumps(sim_par, indent=2),
+            json.dumps(resolved_dict, indent=2),
         )
-    return sim_par
+    return raw_str
 
 
 def _materialize_data_or_file_input(
@@ -291,19 +312,22 @@ def _materialize_data_or_file_input(
 ) -> Any:
     if value is None:
         return None
-    if isinstance(value, dict) and value.get("target_type") == "data_collection":
+    if isinstance(value, dict) and value.get("target_type") in {
+        "data_collection",
+        "ladybug_data_collection",
+    }:
         rel = value.get("path")
         if isinstance(rel, str) and rel:
-            from ladybug.datacollection import BaseCollection
+            from garden.data_collection import _load_json_collection
 
             p = (garden_root / rel).resolve()
             p.relative_to(garden_root)
-            dc = BaseCollection.from_dict(json.loads(p.read_text(encoding="utf-8")))
+            dc = _load_json_collection(p)
             lines = "\n".join(str(v) for v in dc.values)
-            return _write_text_input(run_dir, f"{input_name.replace('-', '_')}.csv", lines)
+            return write_text_input(run_dir, f"{input_name.replace('-', '_')}.csv", lines)
     if isinstance(value, list):
         lines = "\n".join(str(v) for v in value)
-        return _write_text_input(run_dir, f"{input_name.replace('-', '_')}.csv", lines)
+        return write_text_input(run_dir, f"{input_name.replace('-', '_')}.csv", lines)
     return value
 
 
@@ -321,6 +345,77 @@ def _calculation_metadata(recipe_name: str) -> tuple[str, str]:
     if any(k in recipe_name for k in ("annual", "cumulative", "direct-sun")):
         return "matrix", "rfluxmtx"
     return "recipe", "rtrace"
+
+
+def _is_energy_domain_recipe(canonical_name: str, is_external: bool) -> bool:
+    return not is_external and canonical_name in _ENERGY_DOMAIN_RECIPES
+
+
+def _start_annual_energy_via_domain(
+    *,
+    garden_root_path: Path,
+    model_target: dict[str, Any] | None,
+    weather_target: dict[str, Any] | None,
+    epw_path: str | None,
+    ddy_path: str | None,
+    sim_par: dict[str, Any] | str | None,
+    merged_raw: dict[str, Any],
+    run_id: str | None,
+    workers: int | None,
+    reload_old: bool,
+    silent: bool,
+) -> dict[str, Any]:
+    """Route built-in annual-energy-use through the Energy domain runner so targets match EP tools."""
+    from garden.run_energy.annual import start_energy_run
+
+    eff_epw = merged_raw.get("epw") if merged_raw.get("epw") is not None else epw_path
+    eff_ddy = merged_raw.get("ddy") if merged_raw.get("ddy") is not None else ddy_path
+    raw_sim_par = merged_raw.get("sim-par") if merged_raw.get("sim-par") is not None else sim_par
+    sim_par_dict, sim_par_target, _ = _dereference_sim_par(
+        garden_root=garden_root_path,
+        sim_par=raw_sim_par,
+    )
+    if sim_par_target is not None:
+        sim_par_dict = None
+
+    additional_idf = merged_raw.get("additional-idf")
+    additional_idf_path: str | None = None
+    additional_idf_text: str | None = None
+    if isinstance(additional_idf, str) and additional_idf.strip():
+        cand = Path(additional_idf).expanduser()
+        cand_resolved = (garden_root_path / cand).resolve() if not cand.is_absolute() else cand.resolve()
+        if cand_resolved.is_file():
+            additional_idf_path = str(cand_resolved)
+        else:
+            additional_idf_text = additional_idf
+
+    raw_measures = merged_raw.get("measures")
+    measures_path: str | None = None
+    measures: list[dict[str, Any] | str] | None = None
+    if isinstance(raw_measures, str) and raw_measures.strip():
+        measures_path = raw_measures
+    elif isinstance(raw_measures, list):
+        measures = raw_measures
+
+    units = str(merged_raw.get("units") or "si")
+    return start_energy_run(
+        garden_root=str(garden_root_path),
+        epw_path=str(eff_epw) if eff_epw is not None else None,
+        ddy_path=str(eff_ddy) if eff_ddy is not None else None,
+        weather_target=weather_target,
+        model_target=model_target,
+        sim_par=sim_par_dict,
+        simulation_parameter_target=sim_par_target,
+        additional_idf_path=additional_idf_path,
+        additional_idf_text=additional_idf_text,
+        measures_path=measures_path,
+        measures=measures,
+        run_id=run_id,
+        units=units,
+        workers=workers,
+        reload_old=reload_old,
+        silent=silent,
+    )
 
 
 @serialized_run_start
@@ -354,7 +449,7 @@ def start_generic_recipe(
     recipe_obj = Recipe(recipe_source)
     schema_inputs = {inp.name: inp for inp in recipe_obj.inputs}
 
-    garden_root_path = _garden_root(garden_root)
+    garden_root_path = require_garden_root(garden_root)
     manifest = GardenManifest.read(garden_root_path)
     eff_weather_target = weather_file_target if weather_file_target is not None else weather_target
     eff_sky_target = radiance_sky_file if radiance_sky_file is not None else sky_file_target
@@ -366,274 +461,187 @@ def start_generic_recipe(
         for k, v in source_dict.items():
             merged_raw[str(k).strip().lower().replace("_", "-")] = v
 
+    unknown_keys = sorted(key for key in merged_raw if key not in schema_inputs)
+    if unknown_keys:
+        raise ValueError(
+            f"Unknown input(s) for recipe '{canonical_name}': {', '.join(unknown_keys)}. "
+            f"Valid inputs: {', '.join(sorted(schema_inputs))}."
+        )
+
+    if _is_energy_domain_recipe(canonical_name, is_external):
+        return _start_annual_energy_via_domain(
+            garden_root_path=garden_root_path,
+            model_target=model_target,
+            weather_target=eff_weather_target,
+            epw_path=epw_path,
+            ddy_path=ddy_path,
+            sim_par=sim_par,
+            merged_raw=merged_raw,
+            run_id=run_id,
+            workers=workers,
+            reload_old=reload_old,
+            silent=silent,
+        )
+
     resolved_model_target: dict[str, Any] | None = None
     model_path: Path | None = None
     model_display_name = canonical_name
     if "model" in schema_inputs or model_target is not None:
-        if "model" in schema_inputs or model_target is not None:
-            try:
-                manifest, resolved_model_target = resolve_model_target(
-                    garden_root_path,
-                    model_target,
-                )
-                rel_model = resolved_model_target.get("path")
-                if isinstance(rel_model, str) and rel_model:
-                    model_path = (garden_root_path / rel_model).resolve()
-                    model_path.relative_to(garden_root_path)
-                model_obj = load_honeybee_model(garden_root_path, resolved_model_target)
-                model_display_name = getattr(model_obj, "display_name", None) or str(
-                    resolved_model_target.get("model_identifier") or canonical_name
-                )
-            except Exception:
-                if "model" in schema_inputs and schema_inputs["model"].is_required and "model" not in merged_raw:
-                    raise
-
-    normalized_run_id = _normalize_run_id(run_id)
-    for record in _read_index(garden_root_path):
-        if record.get("run_id") == normalized_run_id:
-            existing_status = str(record.get("status", "unknown"))
-            return _run_response(
-                garden_root_path=garden_root_path,
-                manifest=manifest,
-                record=record,
-                message=(
-                    f"Radiance run already exists with status {existing_status}; "
-                    "returning the existing run target."
-                ),
-                report_status="ok" if existing_status in {"running", "completed"} else "warning",
-                warnings=[
-                    "No new recipe was started because run_id already exists. "
-                    "Use a different run_id for a fresh run."
-                ],
+        try:
+            manifest, resolved_model_target = resolve_model_target(
+                garden_root_path,
+                model_target,
             )
+            rel_model = resolved_model_target.get("path")
+            if isinstance(rel_model, str) and rel_model:
+                model_path = (garden_root_path / rel_model).resolve()
+                model_path.relative_to(garden_root_path)
+            model_obj = load_honeybee_model(garden_root_path, resolved_model_target)
+            model_display_name = getattr(model_obj, "display_name", None) or str(
+                resolved_model_target.get("model_identifier") or canonical_name
+            )
+        except Exception:
+            if "model" in schema_inputs and schema_inputs["model"].is_required and "model" not in merged_raw:
+                raise
 
-    run_dir = (
-        garden_root_path
-        / RADIANCE_RUNS_DIR
-        / simulation_folder_name(f"{model_display_name}_{normalized_run_id}")
-    ).resolve()
-    run_dir.relative_to(garden_root_path)
-    run_folder = to_posix_relative(run_dir, garden_root_path)
-    _RADIANCE_RUNS.prepare_folder(
-        garden_root_path,
-        run_folder,
-        recipe=canonical_name,
-        model_target=resolved_model_target or {"model_identifier": model_display_name},
-        preserve_other_recipes=True,
-    )
-    run_dir.mkdir(parents=True, exist_ok=True)
-    _clear_recipe_status_logs(run_dir, canonical_name, simulation_id=normalized_run_id)
+    def _prepare_inputs(run_dir: Path) -> dict[str, Any]:
+        resolved_inputs: dict[str, Any] = {}
+        if "model" in schema_inputs and "model" not in merged_raw:
+            if model_path is not None:
+                resolved_inputs["model"] = str(model_path)
 
-    resolved_inputs: dict[str, Any] = {}
-    if "model" in schema_inputs and "model" not in merged_raw:
-        if model_path is not None:
-            resolved_inputs["model"] = str(model_path)
+        if "epw" in schema_inputs and "epw" not in merged_raw:
+            if eff_weather_target is not None or epw_path is not None:
+                resolved_epw, _ = _resolve_epw_path(
+                    garden_root=garden_root_path,
+                    manifest=manifest,
+                    weather_target=eff_weather_target,
+                    epw_path=epw_path,
+                )
+                resolved_inputs["epw"] = str(resolved_epw)
 
-    if "epw" in schema_inputs and "epw" not in merged_raw:
-        if eff_weather_target is not None or epw_path is not None:
-            resolved_epw, _ = _resolve_epw_path(
+        if "ddy" in schema_inputs and "ddy" not in merged_raw:
+            ddy_val = _resolve_ddy_input(
                 garden_root=garden_root_path,
                 manifest=manifest,
+                ddy_path=ddy_path,
                 weather_target=eff_weather_target,
                 epw_path=epw_path,
             )
-            resolved_inputs["epw"] = str(resolved_epw)
+            if ddy_val is not None:
+                resolved_inputs["ddy"] = ddy_val
 
-    if "ddy" in schema_inputs and "ddy" not in merged_raw:
-        ddy_val = _resolve_ddy_input(
-            garden_root=garden_root_path,
-            manifest=manifest,
-            ddy_path=ddy_path,
-            weather_target=eff_weather_target,
-            epw_path=epw_path,
-        )
-        if ddy_val is not None:
-            resolved_inputs["ddy"] = ddy_val
+        if "wea" in schema_inputs and "wea" not in merged_raw:
+            if wea_target is not None or wea_path is not None:
+                resolved_inputs["wea"] = resolve_wea_path(
+                    garden_root=garden_root_path,
+                    manifest=manifest,
+                    wea_target=wea_target,
+                    wea_path=wea_path,
+                )
+            elif eff_weather_target is not None or epw_path is not None:
+                resolved_epw, _ = _resolve_epw_path(
+                    garden_root=garden_root_path,
+                    manifest=manifest,
+                    weather_target=eff_weather_target,
+                    epw_path=epw_path,
+                )
+                resolved_inputs["wea"] = str(resolved_epw)
 
-    if "wea" in schema_inputs and "wea" not in merged_raw:
-        if wea_target is not None or wea_path is not None:
-            resolved_inputs["wea"] = _resolve_wea_path(
-                garden_root=garden_root_path,
-                manifest=manifest,
-                wea_target=wea_target,
-                wea_path=wea_path,
-            )
-        elif eff_weather_target is not None or epw_path is not None:
-            resolved_epw, _ = _resolve_epw_path(
-                garden_root=garden_root_path,
-                manifest=manifest,
-                weather_target=eff_weather_target,
-                epw_path=epw_path,
-            )
-            resolved_inputs["wea"] = str(resolved_epw)
+        if "sky" in schema_inputs and "sky" not in merged_raw:
+            if eff_sky_target is not None or sky is not None:
+                resolved_inputs["sky"] = resolve_sky_input(
+                    garden_root=garden_root_path,
+                    manifest=manifest,
+                    sky_file_target=eff_sky_target,
+                    sky=sky,
+                )
 
-    if "sky" in schema_inputs and "sky" not in merged_raw:
-        if eff_sky_target is not None or sky is not None:
-            resolved_inputs["sky"] = _resolve_sky_input(
-                garden_root=garden_root_path,
-                manifest=manifest,
-                sky_file_target=eff_sky_target,
-                sky=sky,
-            )
+        if "radiance-parameters" in schema_inputs and radiance_parameters is not None:
+            rad_par = radiance_parameters_from_input(radiance_parameters)
+            if rad_par is not None:
+                resolved_inputs["radiance-parameters"] = rad_par
 
-    if "radiance-parameters" in schema_inputs and radiance_parameters is not None:
-        rad_par = _radiance_parameters_from_input(radiance_parameters)
-        if rad_par is not None:
-            resolved_inputs["radiance-parameters"] = rad_par
-
-    if "schedule" in schema_inputs and schedule is not None and "schedule" not in merged_raw:
-        mat_sch = _materialize_schedule_input(
-            garden_root_path=garden_root_path,
-            manifest=manifest,
-            run_dir=run_dir,
-            schedule=schedule,
-        )
-        if mat_sch is not None:
-            resolved_inputs["schedule"] = mat_sch
-
-    if "sim-par" in schema_inputs and sim_par is not None and "sim-par" not in merged_raw:
-        mat_sp = _materialize_sim_par(
-            garden_root=garden_root_path,
-            run_dir=run_dir,
-            sim_par=sim_par,
-        )
-        if mat_sp is not None:
-            resolved_inputs["sim-par"] = mat_sp
-
-    for key, val in merged_raw.items():
-        if val is None or key not in schema_inputs:
-            continue
-        if key == "schedule":
-            resolved_inputs[key] = _materialize_schedule_input(
+        if "schedule" in schema_inputs and schedule is not None and "schedule" not in merged_raw:
+            mat_sch = materialize_schedule_input(
                 garden_root_path=garden_root_path,
                 manifest=manifest,
                 run_dir=run_dir,
-                schedule=val,
+                schedule=schedule,
             )
-        elif key == "grid-metrics":
-            resolved_inputs[key] = _normalize_grid_metrics(val)
-        elif key in {"air-speed", "clo-value", "met-rate"}:
-            resolved_inputs[key] = _materialize_data_or_file_input(
+            if mat_sch is not None:
+                resolved_inputs["schedule"] = mat_sch
+
+        if "sim-par" in schema_inputs and sim_par is not None and "sim-par" not in merged_raw:
+            mat_sp = _materialize_sim_par(
                 garden_root=garden_root_path,
                 run_dir=run_dir,
-                input_name=key,
-                value=val,
+                sim_par=sim_par,
             )
-        elif key == "sim-par":
-            resolved_inputs[key] = _materialize_sim_par(
-                garden_root=garden_root_path,
-                run_dir=run_dir,
-                sim_par=val,
+            if mat_sp is not None:
+                resolved_inputs["sim-par"] = mat_sp
+
+        for key, val in merged_raw.items():
+            if val is None or key not in schema_inputs:
+                continue
+            if key == "schedule":
+                resolved_inputs[key] = materialize_schedule_input(
+                    garden_root_path=garden_root_path,
+                    manifest=manifest,
+                    run_dir=run_dir,
+                    schedule=val,
+                )
+            elif key == "grid-metrics":
+                resolved_inputs[key] = normalize_grid_metrics(val)
+            elif key in _DATA_COLLECTION_INPUT_KEYS:
+                resolved_inputs[key] = _materialize_data_or_file_input(
+                    garden_root=garden_root_path,
+                    run_dir=run_dir,
+                    input_name=key,
+                    value=val,
+                )
+            elif key == "sim-par":
+                resolved_inputs[key] = _materialize_sim_par(
+                    garden_root=garden_root_path,
+                    run_dir=run_dir,
+                    sim_par=val,
+                )
+            else:
+                resolved_inputs[key] = val
+
+        if workers is not None and "cpu-count" in schema_inputs and "cpu-count" not in resolved_inputs:
+            resolved_inputs["cpu-count"] = workers
+
+        missing_required = [
+            name
+            for name, inp in schema_inputs.items()
+            if inp.is_required and (name not in resolved_inputs or resolved_inputs[name] is None)
+        ]
+        if missing_required:
+            raise ValueError(
+                f"Missing required input(s) for recipe '{canonical_name}': "
+                + ", ".join(missing_required)
             )
-        else:
-            resolved_inputs[key] = val
-
-    if workers is not None and "cpu-count" in schema_inputs and "cpu-count" not in resolved_inputs:
-        resolved_inputs["cpu-count"] = workers
-
-    missing_required = [
-        name
-        for name, inp in schema_inputs.items()
-        if inp.is_required and (name not in resolved_inputs or resolved_inputs[name] is None)
-    ]
-    if missing_required:
-        raise ValueError(
-            f"Missing required input(s) for recipe '{canonical_name}': "
-            + ", ".join(missing_required)
-        )
-
-    resolved_debug_folder: str | None = None
-    if debug_folder:
-        dbg_path = Path(debug_folder).expanduser()
-        if not dbg_path.is_absolute():
-            dbg_path = (garden_root_path / dbg_path).resolve()
-        else:
-            dbg_path = dbg_path.resolve()
-        dbg_path.relative_to(garden_root_path)
-        dbg_path.mkdir(parents=True, exist_ok=True)
-        resolved_debug_folder = str(dbg_path)
+        return resolved_inputs
 
     calc_family, calc_type = _calculation_metadata(canonical_name)
-    target = _run_target(manifest.garden_id, normalized_run_id, canonical_name)
-    record: dict[str, Any] = {
-        "run_id": normalized_run_id,
-        "simulation_id": normalized_run_id,
-        "target": target,
-        "recipe": canonical_name,
-        "recipe_source": recipe_source,
-        "is_external_recipe": is_external,
-        "calculation_family": calc_family,
-        "calculation_type": calc_type,
-        "command_name": canonical_name if is_external else calc_type,
-        "status": "running",
-        "created_at": utc_now_iso(),
-        "model_target": resolved_model_target,
-        "model_display_name": model_display_name,
-        "model_path": to_posix_relative(model_path, garden_root_path) if model_path else None,
-        "run_folder": run_folder,
-        "debug_folder": (
-            to_posix_relative(Path(resolved_debug_folder), garden_root_path)
-            if resolved_debug_folder
-            else None
-        ),
-        "outputs": _missing_outputs(recipe_source, simulation_id=normalized_run_id),
-        "workers": workers,
-        "warnings": [],
-    }
-    _upsert_record(garden_root_path, record)
-
-    try:
-        proc = _submit_radiance_background(
-            garden_root=str(garden_root_path),
-            recipe_name=canonical_name,
-            recipe_source=recipe_source,
-            inputs=resolved_inputs,
-            run_id=normalized_run_id,
-            model_target=resolved_model_target or {},
-            calculation_family=calc_family,
-            calculation_type=calc_type,
-            command_name=canonical_name,
-            workers=workers,
-            reload_old=reload_old,
-            silent=silent,
-            debug_folder=resolved_debug_folder,
-        )
-    except Exception as exc:
-        record.update(
-            {
-                "status": "failed",
-                "completed_at": utc_now_iso(),
-                "outputs": _missing_outputs(recipe_source, simulation_id=normalized_run_id),
-                "warnings": [f"Recipe could not be started: {exc}"],
-            }
-        )
-        _upsert_record(garden_root_path, record)
-        return _run_response(
-            garden_root_path=garden_root_path,
-            manifest=manifest,
-            record=record,
-            message="Recipe could not be started; run record was saved.",
-            report_status="error",
-        )
-
-    worker_pid = getattr(proc, "pid", None)
-    if worker_pid is not None:
-        latest = _RADIANCE_RUNS.get(garden_root_path, normalized_run_id)
-        if latest is not None:
-            record = dict(latest)
-        record["worker_pid"] = worker_pid
-        _upsert_record(garden_root_path, record)
-
-    return _run_response(
-        garden_root_path=garden_root_path,
-        manifest=manifest,
-        record=record,
-        message=(
-            f"Started recipe '{canonical_name}' in background."
-            if record.get("status") == "running"
-            else f"Recipe '{canonical_name}' finished with status {record.get('status')}."
-        ),
-        report_status="error" if record.get("status") == "failed" else "ok",
+    return launch_radiance_recipe_run(
+        garden_root=str(garden_root_path),
+        recipe_name=canonical_name,
+        recipe_source=recipe_source,
+        is_external_recipe=is_external,
+        calculation_family=calc_family,
+        calculation_type=calc_type,
+        command_name=canonical_name if is_external else calc_type,
+        model_target=resolved_model_target,
+        model_path=model_path,
+        model_display_name=model_display_name,
+        prepare_inputs=_prepare_inputs,
+        run_id=run_id,
+        workers=workers,
+        reload_old=reload_old,
+        silent=silent,
+        debug_folder=debug_folder,
     )
 
 

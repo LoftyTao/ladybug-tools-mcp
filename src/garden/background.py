@@ -13,9 +13,10 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-from threading import Thread
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
+
+from garden.paths import safe_ascii_temp_dir
 
 
 @contextmanager
@@ -74,11 +75,51 @@ def capture_recipe_stdio(run_dir: Path, log_name: str = "recipe_stdio.log") -> I
                 handler.setStream(stream)
 
 
-def submit_daemon(fn: Callable[..., Any], *, name: str, **kwargs: Any) -> Thread:
-    """Submit work without keeping the stdio MCP process alive."""
-    thread = Thread(target=fn, kwargs=kwargs, name=name, daemon=True)
-    thread.start()
-    return thread
+def _json_safe(value: Any) -> Any:
+    """Recursively convert ``Path`` values inside a request payload to strings."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _json_safe(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _worker_environment(
+    garden_root: Path,
+    run_dir: Path,
+    *,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a UTF-8 environment with a Garden-contained ASCII temp folder."""
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    temp_dir = safe_ascii_temp_dir(garden_root, run_dir.name)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _record_worker_pid(
+    runs: Any,
+    garden_root: Path,
+    run_id: str,
+    proc: Any,
+    *,
+    recipe: str | None = None,
+) -> None:
+    """Persist the spawned worker PID onto its run ledger record if unset."""
+    worker_pid = getattr(proc, "pid", None)
+    if worker_pid is None:
+        return
+    current = runs.get(garden_root, run_id, recipe=recipe)
+    if current is not None and current.get("worker_pid") is None:
+        current["worker_pid"] = worker_pid
+        runs.upsert(garden_root, current, recipe=recipe)
 
 
 def submit_worker_process(

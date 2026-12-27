@@ -1,29 +1,29 @@
 # Direct dependencies; compile with:
-# uv pip compile --universal --python-version 3.12 --prerelease allow requirements.in -o requirements.txt
+# uv pip compile --universal --python-version 3.12 requirements.in -o requirements.txt
 tomlkit>=0.13,<1
-fastmcp[code-mode]==4.0.5
-PyYAML==6.0.3
-ladybug-core==0.45.3
-ladybug-comfort==0.19.18
-ladybug-geometry==1.35.10
+fastmcp[code-mode]==4.2.11
+PyYAML==6.0.5
+ladybug-core==0.45.8
+ladybug-comfort==0.19.26
+ladybug-geometry==1.35.14
 ladybug-display==0.14.5
 ladybug-vtk==0.16.1
-honeybee-core==1.64.88
-honeybee-energy==1.128.7
-honeybee-radiance==1.66.309
+honeybee-core==1.64.94
+honeybee-energy==1.128.17
+honeybee-radiance==1.66.315
 honeybee-display==0.6.4
 honeybee-doe2==0.26.0
-honeybee-designbuilder==0.4.8
-dragonfly-core==1.77.37
-dragonfly-energy==1.48.5
-dragonfly-radiance==0.4.258
+honeybee-designbuilder==0.5.2
+dragonfly-core==1.77.48
+dragonfly-energy==1.48.23
+dragonfly-radiance==0.4.269
 dragonfly-uwg==0.5.743
 dragonfly-doe2==0.13.0
-dragonfly-designbuilder==0.1.13
-fairyfly-core==0.2.49
+dragonfly-designbuilder==0.2.2
+fairyfly-core==0.2.54
 fairyfly-therm-standards==0.1.0
-libraryfemtherm==0.24.0
-gmsh==4.15.2
+libraryfemtherm==0.25.0
+gmsh==5.0.0
 # Required by bundled honeybee-gbas
 shapely==2.2.0
 # Required by queenbee-local (distutils shim on Python 3.12)

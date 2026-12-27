@@ -40,7 +40,7 @@ from garden.libraries.properties import (
     get_garden_properties_library_object,
     save_garden_properties_library_object,
 )
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 def _validate_unit_interval(value: float, field_name: str) -> float:

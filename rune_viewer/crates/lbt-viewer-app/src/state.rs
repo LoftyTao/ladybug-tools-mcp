@@ -214,11 +214,6 @@ impl ViewerState {
         i18n::apply_rune_language(locale);
     }
 
-    /// Toggle between Chinese (`ZhCn`) and English (`EnUs`).
-    pub fn toggle_locale(&mut self) {
-        self.set_locale(self.locale.toggle());
-    }
-
     /// Set Dark or Light theme and re-render the 3D viewport.
     pub fn set_dark_mode(&mut self, dark: bool) {
         if self.dark_mode != dark {
@@ -619,11 +614,6 @@ impl ViewerState {
         }
     }
 
-    /// Toggle perspective vs orthographic projection and re-render.
-    pub fn toggle_orthographic(&mut self) {
-        self.set_orthographic(!self.renderer.is_orthographic());
-    }
-
     /// Toggle section plane enable/disable and re-render.
     pub fn toggle_section(&mut self) {
         self.section.enabled = !self.section.enabled;
@@ -995,9 +985,4 @@ impl ViewerState {
             }
         }
     }
-}
-
-/// Default English label helper for an `ObjectKind`.
-pub fn object_kind_label(kind: ObjectKind) -> &'static str {
-    i18n::object_kind_label(Locale::EnUs, kind)
 }

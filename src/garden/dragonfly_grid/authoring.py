@@ -53,15 +53,13 @@ from garden.manifest import GardenManifest
 from garden.model_io import (
     load_typed_object,
     load_typed_objects,
-    make_typed_object_target,
-    normalize_typed_object_target,
     points2d_polygon,
     points2d_polyline,
     save_typed_object,
 )
 from garden.paths import require_garden_root, resolve_existing_garden_path, slugify_name
 from garden.visualize.artifacts import save_visualization_set
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 GRID_OBJECT_TARGET_TYPE = "dragonfly_grid_object"
 GRID_DOMAIN = "dragonfly_grid"
@@ -88,42 +86,6 @@ CATALOGS = {
     "power_lines": POWER_LINES,
     "wires": WIRES,
 }
-
-
-def make_grid_object_target(
-    *,
-    garden_id: str,
-    kind: str,
-    identifier: str,
-    path: str,
-) -> dict[str, Any]:
-    """Build a Dragonfly Electric Grid object target."""
-    return make_typed_object_target(
-        target_type=GRID_OBJECT_TARGET_TYPE,
-        domain=GRID_DOMAIN,
-        garden_id=garden_id,
-        kind=kind,
-        identifier=identifier,
-        path=path,
-        allowed_kinds=GRID_OBJECT_KINDS,
-        domain_label=GRID_DOMAIN_LABEL,
-    )
-
-
-def normalize_grid_object_target(
-    value: Any,
-    *,
-    expected_kind: str | None = None,
-) -> dict[str, Any]:
-    """Validate one Dragonfly Electric Grid object target dict."""
-    return normalize_typed_object_target(
-        value,
-        target_type=GRID_OBJECT_TARGET_TYPE,
-        domain=GRID_DOMAIN,
-        allowed_kinds=GRID_OBJECT_KINDS,
-        domain_label=GRID_DOMAIN_LABEL,
-        expected_kind=expected_kind,
-    )
 
 
 def _source_param_to_dict(obj: Any) -> dict[str, Any]:

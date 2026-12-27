@@ -11,37 +11,21 @@ from dragonfly.room2d import Room2D
 from dragonfly.story import Story
 
 from garden.dragonfly_core.creation import (
-    DRAGONFLY_OBJECTS_DIR,
-    _object_type_dir,
+    draft_path,
     _load_object_dict,
     separate_building_top_bottom_stories,
 )
 from garden.dragonfly_core.model_io import (
-    load_dragonfly_model,
     resolve_model_target,
-    save_dragonfly_model,
+    load_target_model,
+    save_changed_model,
 )
 from garden.dragonfly_core.targets import (
     make_dragonfly_object_target,
     normalize_dragonfly_object_target,
-    object_summary,
 )
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
-
-
-def _save_changed_model(
-    garden_root: Path,
-    manifest: Any,
-    model_target: dict[str, Any],
-    model: Model,
-) -> tuple[dict[str, Any], str]:
-    return save_dragonfly_model(
-        garden_root,
-        manifest,
-        model,
-        name=str(model_target["model_identifier"]),
-        set_base=manifest.base_dragonfly_model == model_target,
-    )
+from garden.targets import object_summary
+from garden.contracts import make_persistence_receipt, make_report
 
 
 def _receipt(
@@ -64,16 +48,6 @@ def _receipt(
             **(change_details or {}),
         },
     )
-
-
-def _load_target_model(
-    garden_root: str,
-    model_target: dict[str, Any] | None,
-) -> tuple[Path, Any, dict[str, Any], Model]:
-    garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
-    model = load_dragonfly_model(garden_root_path, resolved_model_target)
-    return garden_root_path, manifest, resolved_model_target, model
 
 
 def _one_by_identifier(objects: list[Any], identifier: str, object_type: str) -> Any:
@@ -204,18 +178,26 @@ def _resolve_identifiers_from_targets(
     object_targets: list[dict[str, Any]] | None,
     identifiers: list[str] | None,
     expected_type: str,
-) -> list[str]:
+) -> tuple[list[str], list[dict[str, Any]], list[str]]:
     resolved: list[str] = []
     seen: set[str] = set()
+    normalized_targets: list[dict[str, Any]] = []
+    target_labels: list[str] = []
     for identifier in identifiers or []:
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError(
+                f"Dragonfly {expected_type} identifier must be a non-empty string."
+            )
         if identifier not in seen:
             resolved.append(identifier)
             seen.add(identifier)
-    for target in object_targets or []:
+    for index, target in enumerate(object_targets or []):
         normalized = normalize_dragonfly_object_target(
             target,
             expected_type=expected_type,
         )
+        normalized_targets.append(normalized)
+        target_labels.append(f"object_targets[{index}]")
         identifier = str(normalized["object_identifier"])
         if identifier not in seen:
             resolved.append(identifier)
@@ -224,27 +206,20 @@ def _resolve_identifiers_from_targets(
         raise ValueError(
             f"Provide object_targets or identifiers for Dragonfly {expected_type} removal."
         )
-    return resolved
+    return resolved, normalized_targets, target_labels
 
 
-def _delete_draft_object(
-    garden_root: Path,
-    *,
-    model_identifier: str,
-    object_type: str,
-    object_identifier: str,
-) -> bool:
-    object_path = (
-        garden_root
-        / DRAGONFLY_OBJECTS_DIR
-        / model_identifier
-        / _object_type_dir(object_type)
-        / f"{object_identifier}.json"
-    )
-    if object_path.exists():
-        object_path.unlink()
-        return True
-    return False
+def _save_removal(
+    root: Path, manifest: Any, target: dict[str, Any], model: Model,
+    kind: str, identifiers: list[str],
+) -> tuple[dict[str, Any], str, int]:
+    paths = {
+        draft_path(root, target["model_identifier"], kind, identifier)
+        for identifier in identifiers
+    }
+    deletes = [path for path in paths if (root / path).is_file()]
+    updated, saved = save_changed_model(root, manifest, target, model, staged_deletes=deletes)
+    return updated, saved, len(deletes)
 
 
 def _removed_model_response(
@@ -259,22 +234,10 @@ def _removed_model_response(
     removed_identifiers: list[str],
     relationship_cleanup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root_path,
-        manifest,
-        resolved_model_target,
-        model,
+    updated_model_target, persisted_path, deleted_draft_count = _save_removal(
+        garden_root_path, manifest, resolved_model_target, model,
+        removed_key.removesuffix("s"), removed_identifiers,
     )
-    deleted_draft_count = 0
-    object_type = removed_key.removesuffix("s")
-    for identifier in removed_identifiers:
-        if _delete_draft_object(
-            garden_root_path,
-            model_identifier=str(updated_model_target["model_identifier"]),
-            object_type=object_type,
-            object_identifier=identifier,
-        ):
-            deleted_draft_count += 1
     removed_counts = {removed_key: len(removed_identifiers)}
     cleanup = relationship_cleanup or {}
     summary_view = {
@@ -334,7 +297,7 @@ def edit_dragonfly_model(
         updated_fields.append("angle_tolerance")
     _require_edit(updated_fields, "model")
 
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
     )
@@ -350,7 +313,7 @@ def edit_dragonfly_model(
     if angle_tolerance is not None:
         model.angle_tolerance = angle_tolerance
 
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -388,11 +351,13 @@ def edit_dragonfly_story(
         updated_fields.append("multiplier")
     _require_edit(updated_fields, "story")
 
+    normalized_story_targets: list[dict[str, Any]] = []
     if story_target is not None:
         normalized_target = normalize_dragonfly_object_target(
             story_target,
             expected_type="story",
         )
+        normalized_story_targets.append(normalized_target)
         target_identifier = str(normalized_target["object_identifier"])
         if story_identifier is not None and story_identifier != target_identifier:
             raise ValueError(
@@ -402,9 +367,11 @@ def edit_dragonfly_story(
     if not story_identifier:
         raise ValueError("Provide story_target or story_identifier.")
 
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        object_targets=normalized_story_targets,
+        target_labels=["story_target"] if normalized_story_targets else None,
     )
     story = _story_by_identifier(model, story_identifier)
     if display_name is not None:
@@ -416,7 +383,7 @@ def edit_dragonfly_story(
     if multiplier is not None:
         story.multiplier = multiplier
 
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -453,7 +420,8 @@ def edit_dragonfly_story(
 def edit_dragonfly_building(
     *,
     garden_root: str,
-    building_identifier: str,
+    building_identifier: str | None = None,
+    building_target: dict[str, Any] | None = None,
     model_target: dict[str, Any] | None = None,
     display_name: str | None = None,
     sort_stories: bool = False,
@@ -469,9 +437,27 @@ def edit_dragonfly_building(
         updated_fields.append("separate_top_bottom_floors")
     _require_edit(updated_fields, "building")
 
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    normalized_building_targets: list[dict[str, Any]] = []
+    if building_target is not None:
+        normalized_target = normalize_dragonfly_object_target(
+            building_target,
+            expected_type="building",
+        )
+        normalized_building_targets.append(normalized_target)
+        target_identifier = str(normalized_target["object_identifier"])
+        if building_identifier is not None and building_identifier != target_identifier:
+            raise ValueError(
+                "building_identifier must match building_target.object_identifier when both are provided."
+            )
+        building_identifier = target_identifier
+    if not building_identifier or not str(building_identifier).strip():
+        raise ValueError("Provide building_target or building_identifier.")
+
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        object_targets=normalized_building_targets,
+        target_labels=["building_target"] if normalized_building_targets else None,
     )
     building = _building_by_identifier(model, building_identifier)
     if display_name is not None:
@@ -481,7 +467,7 @@ def edit_dragonfly_building(
     if separate_top_bottom_floors:
         separate_building_top_bottom_stories(building)
 
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -534,18 +520,27 @@ def edit_dragonfly_room2d(
     projection_distance: float = 0,
 ) -> dict[str, Any]:
     """Edit a model-embedded Dragonfly Room2D using public Room2D APIs."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
-        garden_root,
-        model_target,
-    )
+    normalized_room_targets: list[dict[str, Any]] = []
     if room2d_target is not None:
         normalized_target = normalize_dragonfly_object_target(
             room2d_target,
             expected_type="room2d",
         )
-        room_identifier = str(normalized_target["object_identifier"])
-    if not room_identifier:
+        normalized_room_targets.append(normalized_target)
+        target_identifier = str(normalized_target["object_identifier"])
+        if room_identifier is not None and room_identifier != target_identifier:
+            raise ValueError(
+                "room_identifier must match room2d_target.object_identifier when both are provided."
+            )
+        room_identifier = target_identifier
+    if not room_identifier or not str(room_identifier).strip():
         raise ValueError("edit_dragonfly_room2d requires room2d_target or room_identifier.")
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
+        garden_root,
+        model_target,
+        object_targets=normalized_room_targets,
+        target_labels=["room2d_target"] if normalized_room_targets else None,
+    )
     room = _room_by_identifier(
         model,
         room_identifier,
@@ -582,7 +577,7 @@ def edit_dragonfly_room2d(
     if is_top_exposed is not None:
         room.is_top_exposed = is_top_exposed
 
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -624,12 +619,24 @@ def add_dragonfly_stories_to_building(
     separate_top_bottom_floors: bool = False,
 ) -> dict[str, Any]:
     """Add Story draft objects to an existing Building with Building.add_stories."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    normalized_targets: list[dict[str, Any]] = []
+    if story_targets is not None:
+        if not story_targets:
+            raise ValueError("story_targets must not be empty.")
+        normalized_targets = [
+            normalize_dragonfly_object_target(target, expected_type="story")
+            for target in story_targets
+        ]
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        object_targets=normalized_targets,
+        target_labels=[f"story_targets[{idx}]" for idx in range(len(normalized_targets))]
+        if normalized_targets
+        else None,
     )
-    if story_targets is None and story_identifiers is not None:
-        story_targets = [
+    if not normalized_targets and story_identifiers is not None:
+        normalized_targets = [
             make_dragonfly_object_target(
                 garden_id=manifest.garden_id,
                 model_identifier=str(resolved_model_target["model_identifier"]),
@@ -638,16 +645,12 @@ def add_dragonfly_stories_to_building(
             )
             for identifier in story_identifiers
         ]
-    if not story_targets:
+    if not normalized_targets:
         raise ValueError(
             "add_dragonfly_stories_to_building requires story_targets. If you only "
             "have Story identifiers for draft Stories, pass story_identifiers."
         )
     building = _building_by_identifier(model, building_identifier)
-    normalized_targets = [
-        normalize_dragonfly_object_target(target, expected_type="story")
-        for target in story_targets
-    ]
     stories = [
         Story.from_dict(_load_object_dict(garden_root_path, target))
         for target in normalized_targets
@@ -656,7 +659,7 @@ def add_dragonfly_stories_to_building(
     building.sort_stories()
     if separate_top_bottom_floors:
         separate_building_top_bottom_stories(building)
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -702,13 +705,28 @@ def remove_dragonfly_stories_from_building(
     story_identifiers: list[str],
     model_target: dict[str, Any] | None = None,
     separate_top_bottom_floors: bool = False,
+    story_targets: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Remove Stories from a Building with Building.remove_stories_by_identifier."""
-    if not story_identifiers:
+    normalized_story_targets = [
+        normalize_dragonfly_object_target(item, expected_type="story")
+        for item in (story_targets or [])
+    ]
+    combined_story_ids = list(story_identifiers or [])
+    for item in normalized_story_targets:
+        sid = str(item["object_identifier"])
+        if sid not in combined_story_ids:
+            combined_story_ids.append(sid)
+    if not combined_story_ids:
         raise ValueError("story_identifiers must include at least one Story identifier.")
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    story_identifiers = combined_story_ids
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        object_targets=normalized_story_targets,
+        target_labels=[f"object_targets[{idx}]" for idx in range(len(normalized_story_targets))]
+        if normalized_story_targets
+        else None,
     )
     building = _building_by_identifier(model, building_identifier)
     existing_ids = {story.identifier for story in building.unique_stories}
@@ -746,21 +764,10 @@ def remove_dragonfly_stories_from_building(
     building.sort_stories()
     if separate_top_bottom_floors:
         separate_building_top_bottom_stories(building)
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root_path,
-        manifest,
-        resolved_model_target,
-        model,
+    updated_model_target, persisted_path, deleted_draft_count = _save_removal(
+        garden_root_path, manifest, resolved_model_target, model,
+        "story", [*story_identifiers, *resolved_story_identifiers],
     )
-    deleted_draft_count = 0
-    for identifier in set([*story_identifiers, *resolved_story_identifiers]):
-        if _delete_draft_object(
-            garden_root_path,
-            model_identifier=str(updated_model_target["model_identifier"]),
-            object_type="story",
-            object_identifier=identifier,
-        ):
-            deleted_draft_count += 1
     target = make_dragonfly_object_target(
         garden_id=manifest.garden_id,
         model_identifier=str(updated_model_target["model_identifier"]),
@@ -809,14 +816,16 @@ def remove_dragonfly_room2ds(
     model_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Remove Room2Ds from a Dragonfly Model and clean empty parent objects."""
-    identifiers = _resolve_identifiers_from_targets(
+    identifiers, normalized_targets, target_labels = _resolve_identifiers_from_targets(
         object_targets=object_targets,
         identifiers=room2d_identifiers,
         expected_type="room2d",
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        object_targets=normalized_targets,
+        target_labels=target_labels if normalized_targets else None,
     )
     model_dict = model.to_dict()
     remaining_to_remove = set(identifiers)
@@ -877,14 +886,16 @@ def remove_dragonfly_buildings(
     model_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Remove Buildings from a Dragonfly Model."""
-    identifiers = _resolve_identifiers_from_targets(
+    identifiers, normalized_targets, target_labels = _resolve_identifiers_from_targets(
         object_targets=object_targets,
         identifiers=building_identifiers,
         expected_type="building",
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        object_targets=normalized_targets,
+        target_labels=target_labels if normalized_targets else None,
     )
     model_dict = model.to_dict()
     kept_buildings: list[dict[str, Any]] = []
@@ -926,14 +937,16 @@ def remove_dragonfly_context_shades(
     model_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Remove ContextShades from a Dragonfly Model."""
-    identifiers = _resolve_identifiers_from_targets(
+    identifiers, normalized_targets, target_labels = _resolve_identifiers_from_targets(
         object_targets=object_targets,
         identifiers=context_shade_identifiers,
         expected_type="context_shade",
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        object_targets=normalized_targets,
+        target_labels=target_labels if normalized_targets else None,
     )
     model_dict = model.to_dict()
     kept_shades: list[dict[str, Any]] = []
@@ -1064,9 +1077,19 @@ def edit_dragonfly_object(
         angle_tolerance=angle_tolerance,
     )
     if resolved_type == "model":
-        resolved_model_target = model_target or (
-            target if isinstance(target, dict) and target.get("target_type") == "dragonfly_model" else None
-        )
+        if target is not None and not (
+            isinstance(target, dict) and target.get("target_type") == "dragonfly_model"
+        ):
+            raise ValueError("DF_Edit_Object with object_type='model' requires a Dragonfly model target.")
+        if target is not None and model_target is not None:
+            garden_root_path = Path(garden_root).expanduser().resolve()
+            manifest, resolved_t = resolve_model_target(garden_root_path, target)
+            _, resolved_mt = resolve_model_target(garden_root_path, model_target, manifest=manifest)
+            if resolved_t != resolved_mt:
+                raise ValueError("Provide either target or model_target, not conflicting targets.")
+            resolved_model_target = resolved_t
+        else:
+            resolved_model_target = model_target if model_target is not None else target
         return edit_dragonfly_model(
             garden_root=garden_root,
             model_target=resolved_model_target,
@@ -1077,24 +1100,28 @@ def edit_dragonfly_object(
             angle_tolerance=angle_tolerance,
         )
     if resolved_type == "building":
-        resolved_building_id = building_identifier
-        if resolved_building_id is None and isinstance(target, dict):
-            normalized = normalize_dragonfly_object_target(target, expected_type="building")
-            resolved_building_id = str(normalized["object_identifier"])
-        if not resolved_building_id:
-            raise ValueError("DF_Edit_Object with object_type='building' requires building_identifier or target.")
+        if building_identifier is None and target is None:
+            raise ValueError(
+                "DF_Edit_Object with object_type='building' requires building_identifier or target."
+            )
         return edit_dragonfly_building(
             garden_root=garden_root,
-            building_identifier=resolved_building_id,
+            building_identifier=building_identifier,
+            building_target=target,
             model_target=model_target,
             display_name=display_name,
             sort_stories=sort_stories,
             separate_top_bottom_floors=separate_top_bottom_floors,
         )
     if resolved_type == "story":
-        resolved_story_target = story_target or (
-            target if isinstance(target, dict) and target.get("object_type") == "story" else None
-        )
+        if story_target is not None and target is not None:
+            norm_s = normalize_dragonfly_object_target(story_target, expected_type="story")
+            norm_t = normalize_dragonfly_object_target(target, expected_type="story")
+            if norm_s != norm_t:
+                raise ValueError("Provide either target or story_target, not conflicting targets.")
+            resolved_story_target = norm_s
+        else:
+            resolved_story_target = story_target if story_target is not None else target
         return edit_dragonfly_story(
             garden_root=garden_root,
             story_target=resolved_story_target,
@@ -1105,9 +1132,14 @@ def edit_dragonfly_object(
             floor_to_floor_height=floor_to_floor_height,
             multiplier=multiplier,
         )
-    resolved_room_target = room2d_target or (
-        target if isinstance(target, dict) and target.get("object_type") == "room2d" else None
-    )
+    if room2d_target is not None and target is not None:
+        norm_r = normalize_dragonfly_object_target(room2d_target, expected_type="room2d")
+        norm_t = normalize_dragonfly_object_target(target, expected_type="room2d")
+        if norm_r != norm_t:
+            raise ValueError("Provide either target or room2d_target, not conflicting targets.")
+        resolved_room_target = norm_r
+    else:
+        resolved_room_target = room2d_target if room2d_target is not None else target
     if resolved_room_target is None and room_identifier is None:
         raise ValueError("DF_Edit_Object with object_type='room2d' requires room2d_target, target, or room_identifier.")
     return edit_dragonfly_room2d(
@@ -1167,14 +1199,11 @@ def remove_dragonfly_objects(
         if not building_identifier:
             raise ValueError("Removing stories requires building_identifier.")
         resolved_story_ids = list(story_identifiers or identifiers or [])
-        if object_targets:
-            for item in object_targets:
-                normalized = normalize_dragonfly_object_target(item, expected_type="story")
-                resolved_story_ids.append(str(normalized["object_identifier"]))
         return remove_dragonfly_stories_from_building(
             garden_root=garden_root,
             building_identifier=building_identifier,
             story_identifiers=resolved_story_ids,
+            story_targets=object_targets,
             model_target=model_target,
         )
     if resolved_type == "room2d":

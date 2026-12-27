@@ -22,7 +22,7 @@ from garden.honeybee_core.postprocess import (
 )
 from garden.honeybee_core.targets import normalize_honeybee_model_target
 from garden.paths import require_garden_root
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 
 
 _REPAIR_ACTIONS = (
@@ -70,7 +70,7 @@ def _resolve_other_model(
     *,
     action: str,
 ) -> tuple[dict[str, Any], Model]:
-    if not isinstance(other_model_target, dict):
+    if not isinstance(other_model_target, dict) or not other_model_target:
         raise ValueError(f"other_model_target is required for action={action!r}.")
     normalized = normalize_honeybee_model_target(other_model_target)
     _, resolved = resolve_model_target(garden_root_path, normalized)

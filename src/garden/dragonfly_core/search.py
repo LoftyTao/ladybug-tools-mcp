@@ -15,7 +15,7 @@ from garden.dragonfly_core.targets import (
     make_dragonfly_object_target,
     normalize_dragonfly_object_target,
 )
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 SUPPORTED_OBJECT_TYPES = {"all", "building", "story", "room2d", "context_shade"}
@@ -316,9 +316,19 @@ def search_dragonfly_model_objects(
     if limit is not None and int(limit) < 0:
         raise ValueError("limit must be greater than or equal to 0.")
     garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
+    scope_object_target = (
+        normalize_dragonfly_object_target(children_scope)
+        if children_scope is not None and not isinstance(children_scope, str)
+        else None
+    )
+    scope = _scope_filter(scope_object_target if scope_object_target is not None else children_scope)
+    manifest, resolved_model_target = resolve_model_target(
+        garden_root_path,
+        model_target,
+        object_targets=[scope_object_target] if scope_object_target is not None else (),
+        target_labels=["children_scope"] if scope_object_target is not None else None,
+    )
     model = load_dragonfly_model(garden_root_path, resolved_model_target)
-    scope = _scope_filter(children_scope)
     filtered_matches: list[dict[str, Any]] = []
     model_identifier = str(resolved_model_target["model_identifier"])
     embedded_items = list(

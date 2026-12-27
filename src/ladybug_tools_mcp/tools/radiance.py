@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION, LOCAL_MODIFY, LOCAL_WRITE, READ_ONLY
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     ArtifactTargetRef,
@@ -76,6 +77,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Create_Sky_Asset",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Radiance sky or weather asset in a Garden project. Supports ten "
             "asset_type modes: 'cie_sky' (gensky point-in-time .sky target), "
@@ -413,6 +415,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Create_Modifier",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Honeybee Radiance modifier ('opaque'/Plastic, 'glass', 'metal', "
             "'mirror', 'trans', 'bsdf', 'absdf', 'glow', 'light', 'spotlight', 'illum', "
@@ -546,6 +549,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Create_Modifier_Set",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Honeybee Radiance ModifierSet (optionally inheriting from base_modifier_set "
             "and overriding wall_set, floor_set, roof_ceiling_set, aperture_set, door_set, "
@@ -633,6 +637,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Manage_Luminaires",
+        annotations=LOCAL_MODIFY,
         description=(
             "Create, attach, list, or remove Honeybee Radiance Luminaires (IES LM-63). "
             "Supports custom_lamp modes including predefined CustomLamp.from_lamp_name strings, "
@@ -826,6 +831,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Setup_Dynamic_Group",
+        annotations=LOCAL_MODIFY,
         description=(
             "Apply Radiance dynamic_group_identifier and states (supporting modifier_direct, "
             "vmtx_geometry, dmtx_geometry, and tmtx_thickness) to Shade/Aperture/Door targets, "
@@ -933,6 +939,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Create_Scene_Asset",
+        annotations=LOCAL_MODIFY,
         description=(
             "Create, generate from Honeybee Rooms, merge, split, or remove Radiance SensorGrids "
             "and Views. Persists a .json sidecar alongside .pts so mesh, room_identifier, "
@@ -1233,6 +1240,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Create_Parameters",
+        annotations=READ_ONLY,
         description=(
             "Create recommended Radiance command parameters for all rtrace, rpict, rfluxmtx, "
             "rcontrib, dcglare, evalglare, annual daylight/compliance, or comfort-map recipes. "
@@ -1245,7 +1253,6 @@ def register(mcp: FastMCP) -> None:
             "author",
             "parameters",
         },
-        annotations={"readOnlyHint": True},
         timeout=20,
     )
     def create_radiance_parameters(
@@ -1332,6 +1339,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Start_Simulation",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Start any Garden Honeybee Radiance or comfort-map simulation recipe in the background "
             "(or wait until completion/timeout when wait_seconds is provided). Select recipe from: "
@@ -1344,6 +1352,8 @@ def register(mcp: FastMCP) -> None:
         tags={
             "start",
             "radiance",
+            "daylight",
+            "illuminance",
             "simulate",
             "poll",
         },
@@ -1612,6 +1622,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Manage_Recipes",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Schema-driven generic Queenbee / lbt-recipes runner supporting all 19 installed "
             "lbt-recipes packages (including pmv-comfort-map, utci-comfort-map, adaptive-comfort-map, "
@@ -1751,11 +1762,14 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Read_Results",
+        annotations=LOCAL_WRITE,
         description=(
             "Read compact quantitative results or run postprocessing on a completed Garden Radiance or "
-            "comfort-map run. Supports nine result_kind modes: 'annual_daylight', 'glare', 'compliance', "
+            "comfort-map run. Supports eleven result_kind modes: 'annual_daylight', 'glare', 'compliance', "
             "'grid_summary' (numeric stats for point-in-time-grid/DF/sky-view/radiation/sun-hours/comfort grids), "
             "'annual_postprocess' (post-hoc DA/cDA/UDI/sDA/ASE/uniformity/HOY-filtered stats via honeybee_radiance_postprocess), "
+            "'annual_sensor_timeseries' (8760 hourly lux/irradiance per sensor/grid with optional DataCollection persistence), "
+            "'annual_statistics' (per-sensor axis=1, per-timestep axis=0, or point-in-time hoy annual stats), "
             "'daylight_control_schedule' (8760 electric dimming schedules persisted to Garden for EnergyPlus), "
             "'dynamic_schedule' (sensor_maximum, ies_lm_83, or leed aperture blind schedules), "
             "'comfort_map' (TCP/HSP/CSP summary), and 'list_outputs' (grid folders, HDR images, raw outputs)."
@@ -1763,6 +1777,7 @@ def register(mcp: FastMCP) -> None:
         tags={
             "radiance",
             "metrics",
+            "daylight",
             "compliance",
             "glare",
             "result",
@@ -1787,6 +1802,8 @@ def register(mcp: FastMCP) -> None:
                 "compliance",
                 "grid_summary",
                 "annual_postprocess",
+                "annual_sensor_timeseries",
+                "annual_statistics",
                 "daylight_control_schedule",
                 "dynamic_schedule",
                 "comfort_map",
@@ -1812,7 +1829,7 @@ def register(mcp: FastMCP) -> None:
         ] = "*",
         output_name: Annotated[
             str | None,
-            Field(description="Optional specific output folder name for grid_summary."),
+            Field(description="Scalar grid output. Defaults to da for annual daylight and average-irradiance for annual irradiance."),
         ] = None,
         metrics: Annotated[
             list[str] | None,
@@ -1868,8 +1885,16 @@ def register(mcp: FastMCP) -> None:
         ] = None,
         hoys: Annotated[
             list[float] | None,
-            Field(description="Optional hours of year filter for HOY-filtered statistics in annual_postprocess."),
+            Field(description="Optional hours of year filter for HOY-filtered statistics in annual_postprocess or annual_statistics."),
         ] = None,
+        hoy: Annotated[
+            float | None,
+            Field(description="Optional single hour-of-year (0..8759.5) for point-in-time extraction in annual_statistics.", ge=0, le=8784),
+        ] = None,
+        axis: Annotated[
+            Literal[0, 1],
+            Field(description="Aggregation axis for annual_statistics: 1 for per-sensor across hours (default), 0 for per-timestep across sensors."),
+        ] = 1,
         res_type: Annotated[
             Literal["total", "direct"],
             Field(description="Result component for postprocess / dynamic_schedule: total or direct."),
@@ -1903,8 +1928,8 @@ def register(mcp: FastMCP) -> None:
             Field(description="Persist ScheduleFixedInterval library targets into Garden for daylight_control_schedule."),
         ] = True,
         sensor_index: Annotated[
-            dict[str, list[int]] | None,
-            Field(description="Map {grid_full_id: [sensor_idx]} for dynamic_schedule mode='sensor_maximum'."),
+            dict[str, list[int]] | list[int] | None,
+            Field(description="Map {grid_full_id: [sensor_idx]} or list of sensor indices for dynamic_schedule or annual_sensor_timeseries."),
         ] = None,
         maximum: Annotated[
             float,
@@ -1917,6 +1942,10 @@ def register(mcp: FastMCP) -> None:
         use_states: Annotated[
             bool,
             Field(description="Use simulated blind states instead of shade_transmittance multiplier for ies_lm_83 / leed."),
+        ] = False,
+        save_data_collections: Annotated[
+            bool,
+            Field(description="Persist extracted hourly/statistic DataCollection targets into Garden for annual_sensor_timeseries or annual_statistics."),
         ] = False,
         save_report: Annotated[
             bool,
@@ -2009,6 +2038,46 @@ def register(mcp: FastMCP) -> None:
                     include_values=include_values,
                 ),
             )
+        if result_kind == "annual_sensor_timeseries":
+            from garden.radiance.metrics import extract_annual_sensor_timeseries
+
+            return validate_output(
+                QueryResultModel,
+                extract_annual_sensor_timeseries(
+                    garden_root=garden_root,
+                    run_target=dumped_run_target,
+                    run_id=run_id,
+                    grid_filter=grid_filter,
+                    sensor_index=sensor_index,
+                    dynamic_schedule=dump_input(dynamic_schedule),
+                    res_type=res_type,
+                    mode=mode or "auto",
+                    save_data_collections=save_data_collections,
+                    save_report=save_report,
+                    include_values=include_values,
+                ),
+            )
+        if result_kind == "annual_statistics":
+            from garden.radiance.metrics import compute_annual_radiance_statistics
+
+            return validate_output(
+                QueryResultModel,
+                compute_annual_radiance_statistics(
+                    garden_root=garden_root,
+                    run_target=dumped_run_target,
+                    run_id=run_id,
+                    axis=axis,
+                    grid_filter=grid_filter,
+                    hoys=hoys,
+                    hoy=hoy,
+                    dynamic_schedule=dump_input(dynamic_schedule),
+                    res_type=res_type,
+                    mode=mode or "auto",
+                    save_data_collections=save_data_collections,
+                    save_report=save_report,
+                    include_values=include_values,
+                ),
+            )
         if result_kind == "daylight_control_schedule":
             from garden.radiance.metrics import export_daylight_control_schedules
 
@@ -2086,6 +2155,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Process_HDR_Image",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Analyze or process a Radiance .hdr image artifact. Supports operations: "
             "'falsecolor' (falsecolor .hdr), 'gif' (ra_gif preview), 'png' (ra_bmp + PNG preview), "
@@ -2295,6 +2365,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="RAD_Grid_Result_To_Visualization_Set",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Ladybug Display VisualizationSet target from Radiance SensorGrid result "
             "folders using honeybee_display.model_to_vis_set(grid_data_path=...). Poll the run "
@@ -2339,7 +2410,7 @@ def register(mcp: FastMCP) -> None:
         ] = None,
         output_name: Annotated[
             str | None,
-            Field(description="Optional run output name to use. Defaults to results when resolving from a run."),
+            Field(description="Scalar run output. Uses the same recipe default as RAD_Read_Results grid_summary."),
         ] = None,
         result_subfolder: Annotated[
             str | None,
@@ -2374,9 +2445,9 @@ def register(mcp: FastMCP) -> None:
             Field(description="Optional active grid data folder name when grid_data_path contains multiple datasets."),
         ] = None,
         name: Annotated[
-            str,
-            Field(description="VisualizationSet identifier and artifact name."),
-        ] = "radiance_grid_result",
+            str | None,
+            Field(description="Artifact name. Omit for a unique name per run, metric and selected grid dataset."),
+        ] = None,
         return_visualization_set: Annotated[
             bool,
             Field(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from collections import Counter
 import json
 from pathlib import Path
@@ -10,40 +11,15 @@ from typing import Any
 from honeybee.model import Model
 from honeybee.typing import clean_string
 
-from garden.honeybee_core.locate import iter_honeybee_objects
-from garden.honeybee_core.targets import normalize_honeybee_model_target
+from garden.honeybee_core import locate
 from garden.manifest import GardenManifest
 from garden.model_io import (
     _load_model,
-    _model_filename,
-    _model_target_for_manifest,
-    _resolve_model_target,
     _save_model,
+    resolve_model_target_for_object_targets,
 )
 from garden.paths import require_garden_root, resolve_existing_garden_path, to_posix_relative
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
-
-HONEYBEE_MODELS_DIR = Path("models") / "honeybee"
-
-
-def model_filename(model_identifier: str) -> str:
-    """Return the Garden file name for a Honeybee model identifier."""
-    return _model_filename(model_identifier, "honeybee")
-
-
-def honeybee_model_path(garden_root: Path, model_identifier: str) -> Path:
-    """Return the HBJSON path for a model identifier."""
-    return garden_root / HONEYBEE_MODELS_DIR / _model_filename(model_identifier, "honeybee")
-
-
-def model_target_for_manifest(
-    garden_id: str,
-    model_identifier: str,
-    *,
-    path: str | None = None,
-) -> dict[str, Any]:
-    """Build a Honeybee model target with optional Garden-relative path."""
-    return _model_target_for_manifest(garden_id, model_identifier, "honeybee", path)
+from garden.contracts import make_persistence_receipt, make_report
 
 
 def load_honeybee_model(garden_root: Path, model_target: dict[str, Any]) -> Model:
@@ -51,7 +27,6 @@ def load_honeybee_model(garden_root: Path, model_target: dict[str, Any]) -> Mode
     return _load_model(
         garden_root,
         model_target,
-        normalize_target=normalize_honeybee_model_target,
         target_kind="honeybee",
         loader=lambda path: Model.from_hbjson(str(path), cleanup_irrational=False),
     )
@@ -60,13 +35,19 @@ def load_honeybee_model(garden_root: Path, model_target: dict[str, Any]) -> Mode
 def resolve_model_target(
     garden_root: Path,
     model_target: dict[str, Any] | None = None,
+    *,
+    object_targets: Sequence[dict[str, Any]] = (),
+    target_labels: Sequence[str] | None = None,
+    manifest: GardenManifest | None = None,
 ) -> tuple[GardenManifest, dict[str, Any]]:
-    """Resolve an explicit model target or the Garden base model."""
-    return _resolve_model_target(
+    """Resolve an explicit model target, object-owned model, or Garden base model."""
+    return resolve_model_target_for_object_targets(
         garden_root,
-        model_target,
         domain="honeybee",
-        normalize_target=normalize_honeybee_model_target,
+        model_target=model_target,
+        object_targets=object_targets,
+        target_labels=target_labels,
+        manifest=manifest,
     )
 
 
@@ -85,17 +66,12 @@ def save_honeybee_model(
 ) -> tuple[dict[str, Any], str]:
     """Save a Honeybee model into Garden authoring truth and update manifest."""
     output_name = name or model.identifier
-    data = json.loads(
-        json.dumps(
-            model.to_dict(
-                included_prop=included_prop,
-                triangulate_sub_faces=triangulate_sub_faces,
-            ),
-            indent=indent,
-        )
+    data = model.to_dict(
+        included_prop=included_prop,
+        triangulate_sub_faces=triangulate_sub_faces,
     )
     _patch_hbjson_extension_resources(data, model)
-    content = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+    content = json.dumps(data, indent=indent, ensure_ascii=False).encode("utf-8")
     return _save_model(
         garden_root,
         manifest,
@@ -115,18 +91,23 @@ def _patch_hbjson_extension_resources(data: dict[str, Any], model: Model) -> Non
     radiance = properties.setdefault("radiance", {"type": "ModelRadianceProperties"})
 
     energy_schedules = energy.setdefault("schedules", [])
+    if not isinstance(energy_schedules, list):
+        energy_schedules = list(energy_schedules)
+        energy["schedules"] = energy_schedules
     energy_type_limits = energy.setdefault("schedule_type_limits", [])
+    if not isinstance(energy_type_limits, list):
+        energy_type_limits = list(energy_type_limits)
+        energy["schedule_type_limits"] = energy_type_limits
     radiance_modifiers = radiance.setdefault("modifiers", [])
+    if not isinstance(radiance_modifiers, list):
+        radiance_modifiers = list(radiance_modifiers)
+        radiance["modifiers"] = radiance_modifiers
 
     schedule_ids = {item.get("identifier") for item in energy_schedules if isinstance(item, dict)}
     type_limit_ids = {item.get("identifier") for item in energy_type_limits if isinstance(item, dict)}
     modifier_ids = {item.get("identifier") for item in radiance_modifiers if isinstance(item, dict)}
 
-    for obj, _ in iter_honeybee_objects(
-        model,
-        garden_id="",
-        model_identifier=str(model.identifier),
-    ):
+    for _, obj, _ in locate.iter_model_objects(model):
         _append_missing_energy_schedule_resources(
             obj,
             schedules=energy_schedules,
@@ -365,6 +346,7 @@ def validate_honeybee_model(
     is_valid = len(issues) == 0
 
     return {
+        "model_target": resolved_model_target,
         "is_valid": is_valid,
         "valid": is_valid,
         "issues": issues,

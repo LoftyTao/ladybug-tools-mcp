@@ -6,25 +6,9 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use glam::{Mat4, Vec3, Vec4};
 #[cfg(not(target_arch = "wasm32"))]
 use lbt_renderer_wgpu::BuildingRenderer;
-use lbt_renderer_wgpu::{OrbitCamera, RenderState, pick_scene_ray};
-use lbt_scene::{
-    Bounds3, CameraPose, CameraPreset, ColorBy, IsolationMode, SceneData, SectionSpec,
-};
-
-/// Render state synchronized from `ViewerState` into the 3D renderer.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ViewerRenderState {
-    pub color_by: ColorBy,
-    pub selected_ids: Vec<u32>,
-    pub highlighted_ids: Vec<u32>,
-    pub isolation_mode: IsolationMode,
-    pub validation_error_ids: Vec<u32>,
-    pub validation_warning_ids: Vec<u32>,
-    pub section: Option<SectionSpec>,
-    pub dark_mode: bool,
-    pub show_edges: bool,
-    pub editing_room_id: Option<u32>,
-}
+pub use lbt_renderer_wgpu::RenderState as ViewerRenderState;
+use lbt_renderer_wgpu::{OrbitCamera, pick_scene_ray};
+use lbt_scene::{Bounds3, CameraPose, CameraPreset, SceneData};
 
 /// Result of picking at a viewport coordinate.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -378,22 +362,6 @@ impl ViewerRenderer for CpuCameraBackend {
     }
 }
 
-/// Convert viewer render state to `lbt_renderer_wgpu::RenderState`.
-pub fn to_wgpu_render_state(state: &ViewerRenderState) -> RenderState {
-    RenderState {
-        color_by: state.color_by,
-        selected_ids: state.selected_ids.clone(),
-        highlighted_ids: state.highlighted_ids.clone(),
-        isolation_mode: state.isolation_mode,
-        validation_error_ids: state.validation_error_ids.clone(),
-        validation_warning_ids: state.validation_warning_ids.clone(),
-        section: state.section.clone(),
-        dark_mode: state.dark_mode,
-        show_edges: state.show_edges,
-        editing_room_id: state.editing_room_id,
-    }
-}
-
 /// Camera + CPU Möller–Trumbore ray-picking backend used with `BuildingCompositor`
 /// on both browser WASM (WebGPU/WebGL2) and live desktop GUI.
 #[derive(Default)]
@@ -424,7 +392,7 @@ impl ViewerRenderer for SceneCameraBackend {
     fn set_render_state(&mut self, _state: &ViewerRenderState) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mut r) = self.offscreen {
-            r.set_render_state(&to_wgpu_render_state(_state));
+            r.set_render_state(_state);
         }
     }
 
@@ -510,7 +478,7 @@ impl ViewerRenderer for SceneCameraBackend {
             }
             let r = self.offscreen.as_mut().expect("offscreen renderer initialized");
             r.set_scene(scene);
-            r.set_render_state(&to_wgpu_render_state(state));
+            r.set_render_state(state);
             *r.camera_mut() = self.camera.clone();
             r.render_png(width, height).map_err(|e| e.to_string())
         }
@@ -543,7 +511,7 @@ impl ViewerRenderer for SceneCameraBackend {
             return Ok(None);
         }
         let (ray_o, ray_d) = self.camera.screen_ray(px, py, width, height);
-        let hit = pick_scene_ray(scene, &to_wgpu_render_state(state), ray_o, ray_d).map(|h| {
+        let hit = pick_scene_ray(scene, state, ray_o, ray_d).map(|h| {
             ViewerPickHit {
                 object_id: h.object_id,
                 world_point: h.world_point,
@@ -576,7 +544,7 @@ impl ViewerRenderer for WgpuViewerRenderer {
     }
 
     fn set_render_state(&mut self, state: &ViewerRenderState) {
-        self.inner.set_render_state(&to_wgpu_render_state(state));
+        self.inner.set_render_state(state);
     }
 
     fn apply_camera_preset(

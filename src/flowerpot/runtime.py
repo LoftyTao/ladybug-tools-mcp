@@ -159,23 +159,26 @@ def list_garden_flowerpots(root_folder=None):
     return _wrap_response_flowerpots(response)
 
 
-def link_honeybee_model(
+def _link_model(
+    action,
+    domain_label,
+    deserialize_model,
     flowerpot,
     model,
     write_flag,
     follow_flag,
     component=None,
 ):
-    """Link a Honeybee model to a Flowerpot Garden."""
+    """Link a Honeybee or Dragonfly model to a Flowerpot Garden."""
     if flowerpot is None:
         raise ValueError("_flowerpot is required.")
 
-    payload = _payload_from_input(model, "Honeybee") if model is not None else None
+    payload = _payload_from_input(model, domain_label) if model is not None else None
     state = _load_component_state()
     should_write = state.consume_write_pulse(component, write_flag)
     if payload is not None and not should_write and not follow_flag:
         response = _run_worker(
-            "honeybee_link",
+            action,
             {
                 "flowerpot": _flowerpot_to_dict(flowerpot),
                 "payload": payload,
@@ -193,63 +196,7 @@ def link_honeybee_model(
         }
 
     response = _run_worker(
-        "honeybee_link",
-        {
-            "flowerpot": _flowerpot_to_dict(flowerpot),
-            "payload": payload,
-            "write": bool(should_write),
-            "follow": bool(follow_flag),
-            "component": _component_context(component),
-        },
-    )
-    sync_follow_refresh(component, follow_flag, response.get("flowerpot", flowerpot))
-    if response.get("model") is None:
-        model_out = None
-    else:
-        model_out = _honeybee_model_from_dict(response["model"])
-    return {
-        "model": model_out,
-        "flowerpot": _wrap_flowerpot(response.get("flowerpot", flowerpot)),
-        "changed": bool(response.get("changed")),
-        "report": response.get("report"),
-    }
-
-
-def link_dragonfly_model(
-    flowerpot,
-    model,
-    write_flag,
-    follow_flag,
-    component=None,
-):
-    """Link a Dragonfly model to a Flowerpot Garden."""
-    if flowerpot is None:
-        raise ValueError("_flowerpot is required.")
-
-    payload = _payload_from_input(model, "Dragonfly") if model is not None else None
-    state = _load_component_state()
-    should_write = state.consume_write_pulse(component, write_flag)
-    if payload is not None and not should_write and not follow_flag:
-        response = _run_worker(
-            "dragonfly_link",
-            {
-                "flowerpot": _flowerpot_to_dict(flowerpot),
-                "payload": payload,
-                "write": False,
-                "follow": False,
-                "component": _component_context(component),
-            },
-        )
-        sync_follow_refresh(component, False)
-        return {
-            "model": model,
-            "flowerpot": _wrap_flowerpot(_flowerpot_to_dict(flowerpot)),
-            "changed": False,
-            "report": response.get("report"),
-        }
-
-    response = _run_worker(
-        "dragonfly_link",
+        action,
         {
             "flowerpot": _flowerpot_to_dict(flowerpot),
             "payload": payload,
@@ -260,7 +207,7 @@ def link_dragonfly_model(
     )
     try:
         model_out = (
-            _dragonfly_model_from_dict(response["model"])
+            deserialize_model(response["model"])
             if response.get("model") is not None else None
         )
     except Exception:
@@ -273,6 +220,46 @@ def link_dragonfly_model(
         "changed": bool(response.get("changed")),
         "report": response.get("report"),
     }
+
+
+def link_honeybee_model(
+    flowerpot,
+    model,
+    write_flag,
+    follow_flag,
+    component=None,
+):
+    """Link a Honeybee model to a Flowerpot Garden."""
+    return _link_model(
+        "honeybee_link",
+        "Honeybee",
+        _honeybee_model_from_dict,
+        flowerpot,
+        model,
+        write_flag,
+        follow_flag,
+        component=component,
+    )
+
+
+def link_dragonfly_model(
+    flowerpot,
+    model,
+    write_flag,
+    follow_flag,
+    component=None,
+):
+    """Link a Dragonfly model to a Flowerpot Garden."""
+    return _link_model(
+        "dragonfly_link",
+        "Dragonfly",
+        _dragonfly_model_from_dict,
+        flowerpot,
+        model,
+        write_flag,
+        follow_flag,
+        component=component,
+    )
 
 
 def read_energy_properties_input(
@@ -1010,17 +997,6 @@ def _schedule_delegate(callback):
         return callback
 
 
-def _follow_signature_changed(component):
-    """Return True when the followed Garden/model file appears changed."""
-    previous = _load_component_state().get_follow_signature(component)
-    if previous is None:
-        return True
-    if not previous.get("exists"):
-        return True
-    current = _file_signature(previous.get("path"))
-    return current != previous
-
-
 def _follow_signature(flowerpot):
     """Return a lightweight file signature for a Flowerpot target."""
     flowerpot = _flowerpot_to_dict(flowerpot)
@@ -1075,7 +1051,7 @@ class _WorkerSession(object):
     """Persistent Python 3 worker process for GH component calls."""
 
     def __init__(self):
-        self.process = _open_worker_process(session=True)
+        self.process = _open_worker_process()
 
     def is_alive(self):
         return self.process.poll() is None
@@ -1101,16 +1077,13 @@ class _WorkerSession(object):
         return response.get("result")
 
 
-def _open_worker_process(action=None, session=False):
+def _open_worker_process():
     command = [
         _worker_python_executable(),
         "-m",
         "flowerpot.worker_cli",
+        "--session",
     ]
-    if session:
-        command.append("--session")
-    else:
-        command.append(action)
     return subprocess.Popen(
         command,
         cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")),

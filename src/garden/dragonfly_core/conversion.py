@@ -18,7 +18,7 @@ from garden.honeybee_core.model_io import (
     resolve_model_target as resolve_honeybee_model_target,
     save_honeybee_model,
 )
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 
 
 def dragonfly_model_to_honeybee(
@@ -56,6 +56,7 @@ def dragonfly_model_to_honeybee(
         enforce_adj=enforce_adj,
         enforce_solid=enforce_solid,
     )
+    had_base_honeybee = manifest.base_honeybee_model is not None
     honeybee_model_targets: list[dict[str, Any]] = []
     persisted_paths: list[str] = []
     for index, honeybee_model in enumerate(honeybee_models):
@@ -68,9 +69,11 @@ def dragonfly_model_to_honeybee(
         honeybee_model_targets.append(target)
         persisted_paths.append(persisted_path)
 
+    base_hb_changed = bool(honeybee_model_targets) and (bool(set_base) or not had_base_honeybee)
     receipt = make_persistence_receipt(
         status="persisted",
         garden_id=manifest.garden_id,
+        base_honeybee_model_changed=base_hb_changed,
         model_target=honeybee_model_targets[0] if honeybee_model_targets else {},
         persisted_path=persisted_paths[0] if persisted_paths else None,
         change_summary={
@@ -90,7 +93,7 @@ def dragonfly_model_to_honeybee(
             "source_model_target": resolved_model_target,
             "honeybee_model_count": len(honeybee_model_targets),
             "honeybee_model_targets": honeybee_model_targets,
-            "base_honeybee_model_changed": bool(set_base and honeybee_model_targets),
+            "base_honeybee_model_changed": base_hb_changed,
         },
         "persistence_receipt": receipt,
         "report": make_report(
@@ -124,6 +127,7 @@ def honeybee_model_to_dragonfly(
     )
     dragonfly_model.identifier = clean_string(identifier, "dragonfly model identifier")
     dragonfly_model.display_name = identifier
+    had_base_dragonfly = manifest.base_dragonfly_model is not None
     dragonfly_model_target, persisted_path = save_dragonfly_model(
         garden_root_path,
         manifest,
@@ -131,16 +135,18 @@ def honeybee_model_to_dragonfly(
         name=identifier,
         set_base=set_base,
     )
+    base_df_changed = bool(set_base) or not had_base_dragonfly
     receipt = make_persistence_receipt(
         status="persisted",
         garden_id=manifest.garden_id,
+        base_dragonfly_model_changed=base_df_changed,
         model_target=dragonfly_model_target,
         persisted_path=persisted_path,
         change_summary={
             "operation": "honeybee_model_to_dragonfly",
             "source_model_target": resolved_honeybee_target,
             "dragonfly_model_target": dragonfly_model_target,
-            "base_dragonfly_model_changed": bool(set_base),
+            "base_dragonfly_model_changed": base_df_changed,
         },
     )
     return {
@@ -151,7 +157,7 @@ def honeybee_model_to_dragonfly(
             "garden_target": manifest.target(),
             "source_model_target": resolved_honeybee_target,
             "dragonfly_model_target": dragonfly_model_target,
-            "base_dragonfly_model_changed": bool(set_base),
+            "base_dragonfly_model_changed": base_df_changed,
             "building_count": len(dragonfly_model.buildings),
             "story_count": len(dragonfly_model.stories),
             "room2d_count": len(dragonfly_model.room_2ds),

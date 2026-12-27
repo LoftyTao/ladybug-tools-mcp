@@ -8,6 +8,9 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from garden.visualize._schemas import ChartVisualizationArgs, normalize_chart_inputs
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION, LOCAL_WRITE
+from ladybug_tools_mcp.parameters import register_flat_tool
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     ArtifactTargetRef,
@@ -22,47 +25,6 @@ from ladybug_tools_mcp.contracts import (
     dump_targets,
     validate_output,
 )
-from garden.data_collection import export_data_collection_file
-from garden.run_energy.results import (
-    _data_collections,
-    _monthly_chart_series,
-    _sql_result,
-    energy_result_hourly_plot_to_html,
-    energy_result_monthly_chart_to_html,
-)
-from garden.solar_studies import run_solar_geometry_study
-from garden.visualize.artifacts import (
-    coerce_legend_parameter_dict,
-    export_visualization_set,
-    visualization_set_to_html,
-)
-from garden.visualize.datacollection import (
-    data_collection_hourly_plot_to_html,
-    data_collection_hourly_plot_to_visualization_set,
-    data_collection_monthly_chart_to_html,
-    data_collection_monthly_chart_to_visualization_set,
-)
-from garden.visualize.honeybee import (
-    compose_model_analysis_visualization_set,
-    compose_visualization_sets,
-    honeybee_face_to_visualization_set,
-    honeybee_model_to_visualization_set,
-    honeybee_room_to_visualization_set,
-)
-from garden.visualize.psychrometric_chart import (
-    adaptive_chart_to_visualization_set,
-    psychrometric_chart_to_visualization_set,
-)
-from garden.visualize.sky import (
-    compass_to_visualization_set,
-    sky_matrix_to_radiation_dome_visualization_set,
-    sky_matrix_to_radiation_rose_visualization_set,
-    sky_matrix_to_skydome_visualization_set,
-    sunpath_to_visualization_set,
-    view_sphere_to_visualization_set,
-    wind_profile_to_visualization_set,
-)
-from garden.visualize.windrose import windrose_to_visualization_set
 
 
 def _require_garden_root(garden_root: str | None, context: str) -> str:
@@ -76,6 +38,8 @@ def _coerce_strategy_layers(
 ) -> list[dict[str, Any]] | None:
     if strategy_layers is None:
         return None
+    from garden.visualize.artifacts import coerce_legend_parameter_dict
+
     coerced_layers: list[dict[str, Any]] = []
     for layer in strategy_layers:
         if isinstance(layer, dict) and layer.get("legend_parameter") is not None:
@@ -97,9 +61,12 @@ def _extract_energy_hourly_collection(
     output_name: str,
     collection_index: int,
     run_period_index: int | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    from garden.paths import to_posix_relative
+    from garden.run_energy.results import _data_collections, _sql_result
+
     garden_root_path = Path(garden_root).expanduser().resolve()
-    _run_id, _sql_path, sql, _record = _sql_result(
+    resolved_run_id, sql_path, sql, record = _sql_result(
         garden_root=garden_root_path,
         run_target=energy_run_target,
         run_id=run_id,
@@ -111,7 +78,14 @@ def _extract_energy_hourly_collection(
         raise ValueError(
             f"collection_index {collection_index} is outside the returned DataCollection range (0..{len(collections) - 1})."
         )
-    return collections[collection_index].to_dict()
+    provenance = {
+        "run_id": resolved_run_id,
+        "run_target": record.get("target") or energy_run_target,
+        "sql_path": to_posix_relative(sql_path, garden_root_path),
+        "output_name": output_name,
+        "collection_index": collection_index,
+    }
+    return collections[collection_index].to_dict(), provenance
 
 
 def _extract_energy_monthly_series(
@@ -121,9 +95,12 @@ def _extract_energy_monthly_series(
     run_id: str | None,
     series: list[dict[str, Any]],
     time_interval: str,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from garden.paths import to_posix_relative
+    from garden.run_energy.results import _monthly_chart_series, _sql_result
+
     garden_root_path = Path(garden_root).expanduser().resolve()
-    _run_id, _sql_path, sql, _record = _sql_result(
+    resolved_run_id, sql_path, sql, record = _sql_result(
         garden_root=garden_root_path,
         run_target=energy_run_target,
         run_id=run_id,
@@ -133,13 +110,378 @@ def _extract_energy_monthly_series(
         series=series,
         time_interval=time_interval,
     )
-    return [
-        {
-            "data_collection": collection.to_dict(),
-            "label": summary.get("label"),
-        }
-        for collection, summary in zip(collections, summaries)
-    ]
+    provenance = {
+        "run_id": resolved_run_id,
+        "run_target": record.get("target") or energy_run_target,
+        "sql_path": to_posix_relative(sql_path, garden_root_path),
+        "sql_series": summaries,
+    }
+    return (
+        [
+            {
+                "data_collection": collection.to_dict(),
+                "label": summary.get("label"),
+            }
+            for collection, summary in zip(collections, summaries)
+        ],
+        provenance,
+    )
+
+
+def _attach_sql_provenance(
+    res: dict[str, Any],
+    provenance: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not provenance:
+        return res
+    summary = res.setdefault("summary_view", {})
+    summary["run_id"] = provenance["run_id"]
+    summary["sql_path"] = provenance["sql_path"]
+    if provenance.get("run_target") is not None:
+        res.setdefault("run_target", provenance["run_target"])
+        summary["run_target"] = provenance["run_target"]
+    if "output_name" in provenance:
+        summary["output_name"] = provenance["output_name"]
+        summary["collection_index"] = provenance["collection_index"]
+    if "sql_series" in provenance:
+        summary["sql_series"] = provenance["sql_series"]
+    return res
+
+
+def _run_chart(raw_args: dict[str, Any]) -> ArtifactResultModel:
+    from garden.visualize.artifacts import (
+        coerce_legend_parameter_dict,
+        visualization_set_to_html,
+    )
+
+    params = normalize_chart_inputs(raw_args)
+    pixel_width = params.pop("width", None)
+    pixel_height = params.pop("height", None)
+
+    def _finish(res: dict[str, Any]) -> ArtifactResultModel:
+        if pixel_width is not None or pixel_height is not None:
+            res.setdefault("summary_view", {})["export_dimensions_note"] = (
+                f"Chart geometry uses model units (x_dim/y_dim); passed pixel hints "
+                f"width={pixel_width}, height={pixel_height} apply when exporting via "
+                "LB_Export_Visualization_Set(export_format='svg'|'png', width=..., height=...)."
+            )
+        return validate_output(ArtifactResultModel, res)
+
+    dumped_energy_run_target = params["energy_run_target"]
+    dumped_dc_target = params["data_collection_target"]
+    dumped_dc = params["data_collection"]
+    dumped_series = params["series"]
+    coerced_legend = coerce_legend_parameter_dict(params["legend_parameter"])
+    chart_type = params["chart_type"]
+    export_format = params["export_format"]
+    garden_root = params["garden_root"]
+    x_dim = params["x_dim"]
+    y_dim = params["y_dim"]
+    name = params["name"]
+    output_subdir = params["output_subdir"]
+    return_visualization_set = params["return_visualization_set"]
+    run_id = params["run_id"]
+    output_name = params["output_name"]
+    collection_index = params["collection_index"]
+    run_period_index = params["run_period_index"]
+    time_interval = params["time_interval"]
+    chart_title = params["chart_title"]
+    y_axis_title = params["y_axis_title"]
+    stack = params["stack"]
+    percentile = params["percentile"]
+    time_marks = params["time_marks"]
+    z_dim = params["z_dim"]
+    reverse_y = params["reverse_y"]
+    custom_hours = params["custom_hours"]
+    y_axis_min = params["y_axis_min"]
+    y_axis_max = params["y_axis_max"]
+
+    if chart_type == "hourly_plot":
+        from garden.visualize.datacollection import (
+            data_collection_hourly_plot_to_html,
+            data_collection_hourly_plot_to_visualization_set,
+        )
+
+        chart_name = name or (
+            "energy_result_hourly_plot"
+            if (dumped_energy_run_target is not None or run_id is not None or output_name is not None)
+            else "data_collection_hourly_plot"
+        )
+        is_sql_input = (
+            dumped_dc is None
+            and dumped_dc_target is None
+            and (dumped_energy_run_target is not None or run_id is not None or output_name is not None)
+        )
+        sql_provenance: dict[str, Any] | None = None
+        if is_sql_input:
+            if not output_name:
+                raise ValueError(
+                    "output_name is required for Energy SQL hourly_plot."
+                )
+            root = _require_garden_root(garden_root, "Energy SQL hourly_plot")
+            dumped_dc, sql_provenance = _extract_energy_hourly_collection(
+                garden_root=root,
+                energy_run_target=dumped_energy_run_target,
+                run_id=run_id,
+                output_name=output_name,
+                collection_index=collection_index,
+                run_period_index=run_period_index,
+            )
+
+        if export_format == "html":
+            root = _require_garden_root(garden_root, "hourly_plot HTML export")
+            default_subdir = (
+                "artifacts/energy/results/html"
+                if is_sql_input
+                else "artifacts/visualization/datacollections/html"
+            )
+            res = data_collection_hourly_plot_to_html(
+                garden_root=root,
+                data_collection=dumped_dc,
+                data_collection_target=dumped_dc_target,
+                legend_parameter=coerced_legend,
+                x_dim=x_dim,
+                y_dim=y_dim,
+                z_dim=z_dim,
+                reverse_y=reverse_y,
+                custom_hours=custom_hours,
+                name=chart_name,
+                output_subdir=output_subdir or default_subdir,
+            )
+            return _finish(_attach_sql_provenance(res, sql_provenance))
+        res = data_collection_hourly_plot_to_visualization_set(
+            data_collection=dumped_dc,
+            data_collection_target=dumped_dc_target,
+            garden_root=garden_root,
+            legend_parameter=coerced_legend,
+            x_dim=x_dim,
+            y_dim=y_dim,
+            z_dim=z_dim,
+            reverse_y=reverse_y,
+            custom_hours=custom_hours,
+            name=chart_name,
+            return_visualization_set=return_visualization_set,
+        )
+        return _finish(_attach_sql_provenance(res, sql_provenance))
+
+    if chart_type == "monthly_chart":
+        from garden.visualize.datacollection import (
+            data_collection_monthly_chart_to_html,
+            data_collection_monthly_chart_to_visualization_set,
+        )
+
+        if not dumped_series:
+            raise ValueError("series must include at least one entry for monthly_chart.")
+        is_sql_series = (
+            dumped_energy_run_target is not None
+            or run_id is not None
+            or any(
+                isinstance(item, dict)
+                and "output_name" in item
+                and "data_collection" not in item
+                and "data_collection_target" not in item
+                for item in dumped_series
+            )
+        )
+        chart_name = name or (
+            "energy_result_monthly_chart"
+            if is_sql_series
+            else "data_collection_monthly_chart"
+        )
+        effective_time_interval = time_interval
+        resolved_series = dumped_series
+        sql_provenance = None
+        if is_sql_series:
+            root = _require_garden_root(garden_root, "Energy SQL monthly_chart")
+            resolved_series, sql_provenance = _extract_energy_monthly_series(
+                garden_root=root,
+                energy_run_target=dumped_energy_run_target,
+                run_id=run_id,
+                series=dumped_series,
+                time_interval=time_interval,
+            )
+            effective_time_interval = "as_is"
+
+        if export_format == "html":
+            root = _require_garden_root(garden_root, "monthly_chart HTML export")
+            default_subdir = (
+                "artifacts/energy/results/html"
+                if is_sql_series
+                else "artifacts/visualization/datacollections/html"
+            )
+            res = data_collection_monthly_chart_to_html(
+                garden_root=root,
+                series=resolved_series,
+                time_interval=effective_time_interval,
+                chart_title=chart_title,
+                y_axis_title=y_axis_title,
+                stack=stack,
+                percentile=percentile,
+                time_marks=time_marks,
+                y_axis_min=y_axis_min,
+                y_axis_max=y_axis_max,
+                legend_parameter=coerced_legend,
+                x_dim=x_dim,
+                y_dim=y_dim,
+                name=chart_name,
+                output_subdir=output_subdir or default_subdir,
+            )
+            return _finish(_attach_sql_provenance(res, sql_provenance))
+        res = data_collection_monthly_chart_to_visualization_set(
+            series=resolved_series,
+            garden_root=garden_root,
+            time_interval=effective_time_interval,
+            chart_title=chart_title,
+            y_axis_title=y_axis_title,
+            stack=stack,
+            percentile=percentile,
+            time_marks=time_marks,
+            y_axis_min=y_axis_min,
+            y_axis_max=y_axis_max,
+            legend_parameter=coerced_legend,
+            x_dim=x_dim,
+            y_dim=y_dim,
+            name=chart_name,
+            return_visualization_set=return_visualization_set,
+        )
+        return _finish(_attach_sql_provenance(res, sql_provenance))
+
+    if chart_type == "psychrometric_chart":
+        from garden.visualize.psychrometric_chart import (
+            psychrometric_chart_to_visualization_set,
+        )
+
+        root = _require_garden_root(garden_root, "psychrometric_chart")
+        dumped_temp_target = params["temperature_target"]
+        dumped_rh_target = params["relative_humidity_target"]
+        if dumped_temp_target is None or dumped_rh_target is None:
+            raise ValueError(
+                "temperature_target and relative_humidity_target are required for psychrometric_chart."
+            )
+        chart_name = name or "psychrometric_chart"
+        res = psychrometric_chart_to_visualization_set(
+            garden_root=root,
+            temperature_target=dumped_temp_target,
+            relative_humidity_target=dumped_rh_target,
+            strategy_layers=_coerce_strategy_layers(params["strategy_layers"]),
+            comfort_polygon=params["comfort_polygon"],
+            include_passive_strategies=params["include_passive_strategies"],
+            passive_strategy_parameters=params["passive_strategy_parameters"],
+            passive_strategies=params["passive_strategies"],
+            incident_irradiance_target=params["incident_irradiance_target"],
+            outdoor_temperature_target=params["outdoor_temperature_target"],
+            mean_radiant_temperature_target=params["mean_radiant_temperature_target"],
+            air_speed_target=params["air_speed_target"],
+            wind_speed_target=params["wind_speed_target"],
+            comfort_parameter=params["comfort_parameter"],
+            average_pressure=params["average_pressure"],
+            legend_parameter=coerced_legend,
+            base_point=params["base_point"],
+            x_dim=1 if x_dim is None else x_dim,
+            y_dim=1500 if y_dim is None else y_dim,
+            min_temperature=params["min_temperature"],
+            max_temperature=params["max_temperature"],
+            max_humidity_ratio=params["max_humidity_ratio"],
+            use_ip=params["use_ip"],
+            z=params["z"],
+            plot_wet_bulb=params["plot_wet_bulb"],
+            name=chart_name,
+            return_visualization_set=True if export_format == "html" else return_visualization_set,
+        )
+        if export_format == "html":
+            return _finish(
+                visualization_set_to_html(
+                    garden_root=root,
+                    visualization_set=res["visualization_set"],
+                    name=chart_name,
+                    output_subdir=output_subdir or "artifacts/visualization/html",
+                )
+            )
+        return _finish(res)
+
+    if chart_type == "adaptive_chart":
+        from garden.visualize.psychrometric_chart import (
+            adaptive_chart_to_visualization_set,
+        )
+
+        root = _require_garden_root(garden_root, "adaptive_chart")
+        effective_outdoor = params["outdoor_temperature_target"] or params["temperature_target"]
+        if effective_outdoor is None:
+            raise ValueError(
+                "outdoor_temperature_target is required for adaptive_chart."
+            )
+        chart_name = name or "adaptive_chart"
+        res = adaptive_chart_to_visualization_set(
+            garden_root=root,
+            outdoor_temperature_target=effective_outdoor,
+            operative_temperature_target=params["operative_temperature_target"],
+            air_temperature_target=params["air_temperature_target"],
+            mean_radiant_temperature_target=params["mean_radiant_temperature_target"],
+            air_speed_target=params["air_speed_target"],
+            relative_humidity_target=params["relative_humidity_target"],
+            wind_speed_target=params["wind_speed_target"],
+            comfort_parameter=params["comfort_parameter"],
+            comfort_polygon=params["comfort_polygon"],
+            include_passive_strategies=params["include_passive_strategies"],
+            passive_strategy_parameters=params["passive_strategy_parameters"],
+            passive_strategies=params["passive_strategies"],
+            incident_irradiance_target=params["incident_irradiance_target"],
+            average_pressure=params["average_pressure"],
+            strategy_layers=_coerce_strategy_layers(params["strategy_layers"]),
+            legend_parameter=coerced_legend,
+            base_point=params["base_point"],
+            x_dim=1 if x_dim is None else x_dim,
+            y_dim=1 if y_dim is None else y_dim,
+            min_prevailing=params["min_prevailing"],
+            max_prevailing=params["max_prevailing"],
+            min_operative=params["min_operative"],
+            max_operative=params["max_operative"],
+            use_ip=params["use_ip"],
+            z=params["z"],
+            name=chart_name,
+            return_visualization_set=True if export_format == "html" else return_visualization_set,
+        )
+        if export_format == "html":
+            return _finish(
+                visualization_set_to_html(
+                    garden_root=root,
+                    visualization_set=res["visualization_set"],
+                    name=chart_name,
+                    output_subdir=output_subdir or "artifacts/visualization/html",
+                )
+            )
+        return _finish(res)
+
+    from garden.visualize.windrose import windrose_to_visualization_set
+
+    root = _require_garden_root(garden_root, "windrose")
+    chart_name = name or "wind_rose"
+    res = windrose_to_visualization_set(
+        garden_root=root,
+        direction_data_collection=params["direction_data_collection"],
+        direction_data_collection_target=params["direction_data_collection_target"],
+        analysis_data_collection=params["analysis_data_collection"],
+        analysis_data_collection_target=params["analysis_data_collection_target"],
+        direction_count=params["direction_count"],
+        calm_threshold=params["calm_threshold"],
+        analysis_period=params["analysis_period"],
+        north=params["north"],
+        show_zeros=params["show_zeros"],
+        frequency_labels=params["frequency_labels"],
+        legend_parameter=coerced_legend,
+        name=chart_name,
+        return_visualization_set=True if export_format == "html" else return_visualization_set,
+    )
+    if export_format == "html":
+        return _finish(
+            visualization_set_to_html(
+                garden_root=root,
+                visualization_set=res["visualization_set"],
+                name=chart_name,
+                output_subdir=output_subdir or "artifacts/visualization/html",
+            )
+        )
+    return _finish(res)
 
 
 def register(mcp: FastMCP) -> None:
@@ -147,6 +489,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="LB_Honeybee_To_Visualization_Set",
+        annotations=LOCAL_WRITE,
         tags={"ladybug", "honeybee", "visualization", "visualization-set", "display", "target"},
         timeout=45,
     )
@@ -209,6 +552,12 @@ def register(mcp: FastMCP) -> None:
         ] = True,
     ) -> MutationResultModel:
         """Convert a Honeybee Model, Room, or Face to a VisualizationSet."""
+        from garden.visualize.honeybee import (
+            honeybee_face_to_visualization_set,
+            honeybee_model_to_visualization_set,
+            honeybee_room_to_visualization_set,
+        )
+
         dumped_target = dump_target(target)
         dumped_model_target = dump_target(model_target)
         dumped_room_attrs = dump_input(room_attributes)
@@ -268,8 +617,12 @@ def register(mcp: FastMCP) -> None:
             f"Unsupported Honeybee object_type in target: {object_type!r}. Expected 'room', 'face', or omit target for full model."
         )
 
-    @mcp.tool(
+    register_flat_tool(
+        mcp,
+        args_model=ChartVisualizationArgs,
+        handler=_run_chart,
         name="LB_Chart_To_Visualization_Set",
+        annotations=LOCAL_WRITE,
         description=(
             "Build HourlyPlot, MonthlyChart, PsychrometricChart, AdaptiveChart, or WindRose "
             "VisualizationSet or HTML. Use return_visualization_set=False for compact summary/target; "
@@ -278,698 +631,10 @@ def register(mcp: FastMCP) -> None:
         tags={"ladybug", "visualization", "visualization-set", "chart", "hourly-plot", "monthly-chart", "psychrometric", "windrose", "html", "legend"},
         timeout=45,
     )
-    def LB_Chart_To_Visualization_Set(
-        chart_type: Annotated[
-            Literal[
-                "hourly_plot",
-                "monthly_chart",
-                "psychrometric_chart",
-                "adaptive_chart",
-                "windrose",
-            ],
-            Field(description="Chart type."),
-        ],
-        export_format: Annotated[
-            Literal["visualization_set", "html"],
-            Field(description="Output format."),
-        ] = "visualization_set",
-        garden_root: Annotated[
-            Any,
-            Field(description="Garden root path."),
-        ] = None,
-        legend_parameter: Annotated[
-            Any,
-            Field(description="LegendParameters overrides dict."),
-        ] = None,
-        x_dim: Annotated[
-            Any,
-            Field(description="Model X dimension."),
-        ] = None,
-        y_dim: Annotated[
-            Any,
-            Field(description="Model Y dimension."),
-        ] = None,
-        width: Annotated[
-            Any,
-            Field(description="Width px (see LB_Export_Visualization_Set)."),
-        ] = None,
-        height: Annotated[
-            Any,
-            Field(description="Height px (see LB_Export_Visualization_Set)."),
-        ] = None,
-        name: Annotated[
-            Any,
-            Field(description="Output name."),
-        ] = None,
-        output_subdir: Annotated[
-            Any,
-            Field(description="HTML subdir."),
-        ] = None,
-        return_visualization_set: Annotated[
-            bool,
-            Field(description="Return VisualizationSet JSON (False recommended)."),
-        ] = True,
-        energy_run_target: Annotated[
-            Any,
-            Field(description="SQL run target."),
-        ] = None,
-        run_id: Annotated[
-            Any,
-            Field(description="SQL run_id."),
-        ] = None,
-        output_name: Annotated[
-            Any,
-            Field(description="SQL output."),
-        ] = None,
-        collection_index: Annotated[
-            int,
-            Field(description="SQL index."),
-        ] = 0,
-        run_period_index: Annotated[
-            Any,
-            Field(description="Run period idx."),
-        ] = None,
-        data_collection: Annotated[
-            Any,
-            Field(description="DataCollection dict."),
-        ] = None,
-        data_collection_target: Annotated[
-            Any,
-            Field(description="DataCollection target."),
-        ] = None,
-        series: Annotated[
-            Any,
-            Field(description="Series list."),
-        ] = None,
-        time_interval: Annotated[
-            str,
-            Field(description="as_is, hourly, daily, monthly, total_*."),
-        ] = "as_is",
-        chart_title: Annotated[
-            Any,
-            Field(description="Chart title."),
-        ] = None,
-        y_axis_title: Annotated[
-            Any,
-            Field(description="Y-axis label."),
-        ] = None,
-        stack: Annotated[
-            bool,
-            Field(description="Stack series."),
-        ] = False,
-        percentile: Annotated[
-            float,
-            Field(description="Percentile 0-100."),
-        ] = 34,
-        time_marks: Annotated[
-            bool,
-            Field(description="Hour marks."),
-        ] = False,
-        temperature_target: Annotated[
-            Any,
-            Field(description="Air temp target."),
-        ] = None,
-        relative_humidity_target: Annotated[
-            Any,
-            Field(description="RH % target."),
-        ] = None,
-        strategy_layers: Annotated[
-            Any,
-            Field(description="Overlay specs."),
-        ] = None,
-        average_pressure: Annotated[
-            float,
-            Field(description="Pressure Pa."),
-        ] = 101325,
-        base_point: Annotated[
-            Any,
-            Field(description="Origin point."),
-        ] = None,
-        min_temperature: Annotated[
-            float,
-            Field(description="Min temp C."),
-        ] = -20,
-        max_temperature: Annotated[
-            float,
-            Field(description="Max temp C."),
-        ] = 50,
-        max_humidity_ratio: Annotated[
-            float,
-            Field(description="Max hum ratio."),
-        ] = 0.03,
-        use_ip: Annotated[
-            bool,
-            Field(description="IP units."),
-        ] = False,
-        z: Annotated[
-            float,
-            Field(description="Z elevation."),
-        ] = 0,
-        plot_wet_bulb: Annotated[
-            bool,
-            Field(description="Wet-bulb lines."),
-        ] = False,
-        direction_data_collection: Annotated[
-            Any,
-            Field(description="Wind dir dict."),
-        ] = None,
-        direction_data_collection_target: Annotated[
-            Any,
-            Field(description="Wind dir target."),
-        ] = None,
-        analysis_data_collection: Annotated[
-            Any,
-            Field(description="Petal dict."),
-        ] = None,
-        analysis_data_collection_target: Annotated[
-            Any,
-            Field(description="Petal target."),
-        ] = None,
-        direction_count: Annotated[
-            int,
-            Field(description="Bins >=3."),
-        ] = 36,
-        calm_threshold: Annotated[
-            float,
-            Field(description="Calm thresh."),
-        ] = 1e-10,
-        analysis_period: Annotated[
-            Any,
-            Field(description="AnalysisPeriod."),
-        ] = None,
-        north: Annotated[
-            float,
-            Field(description="North deg."),
-        ] = 0.0,
-        show_zeros: Annotated[
-            bool,
-            Field(description="Show zeros."),
-        ] = False,
-        frequency_labels: Annotated[
-            bool,
-            Field(description="Freq rings."),
-        ] = True,
-        z_dim: Annotated[
-            float,
-            Field(description="3D Z scale."),
-        ] = 0.0,
-        reverse_y: Annotated[
-            bool,
-            Field(description="Reverse Y."),
-        ] = False,
-        custom_hours: Annotated[
-            Any,
-            Field(description="Custom hours."),
-        ] = None,
-        y_axis_min: Annotated[
-            Any,
-            Field(description="Lower Y bound."),
-        ] = None,
-        y_axis_max: Annotated[
-            Any,
-            Field(description="Upper Y bound."),
-        ] = None,
-        comfort_polygon: Annotated[
-            Any,
-            Field(description="Polygon dict."),
-        ] = None,
-        include_passive_strategies: Annotated[
-            bool,
-            Field(description="Passive polygons."),
-        ] = True,
-        passive_strategy_parameters: Annotated[
-            Any,
-            Field(description="Strategy params."),
-        ] = None,
-        passive_strategies: Annotated[
-            Any,
-            Field(description="Strategy names."),
-        ] = None,
-        incident_irradiance_target: Annotated[
-            Any,
-            Field(description="Irradiance target."),
-        ] = None,
-        outdoor_temperature_target: Annotated[
-            Any,
-            Field(description="Outdoor target."),
-        ] = None,
-        operative_temperature_target: Annotated[
-            Any,
-            Field(description="Operative target."),
-        ] = None,
-        air_temperature_target: Annotated[
-            Any,
-            Field(description="Air temp target."),
-        ] = None,
-        mean_radiant_temperature_target: Annotated[
-            Any,
-            Field(description="MRT target."),
-        ] = None,
-        air_speed_target: Annotated[
-            Any,
-            Field(description="Air speed target."),
-        ] = None,
-        wind_speed_target: Annotated[
-            Any,
-            Field(description="Wind speed target."),
-        ] = None,
-        comfort_parameter: Annotated[
-            Any,
-            Field(description="PMV/AdaptiveParameter dict."),
-        ] = None,
-        min_prevailing: Annotated[
-            float,
-            Field(description="Min prevailing C."),
-        ] = 10,
-        max_prevailing: Annotated[
-            float,
-            Field(description="Max prevailing C."),
-        ] = 33,
-        min_operative: Annotated[
-            float,
-            Field(description="Min operative C."),
-        ] = 14,
-        max_operative: Annotated[
-            float,
-            Field(description="Max operative C."),
-        ] = 40,
-    ) -> ArtifactResultModel:
-        """Build HourlyPlot, MonthlyChart, PsychrometricChart, AdaptiveChart, or WindRose VisualizationSet/HTML."""
-        from garden.visualize._schemas import normalize_chart_inputs
-
-        params = normalize_chart_inputs(
-            {
-                "chart_type": chart_type,
-                "export_format": export_format,
-                "garden_root": garden_root,
-                "legend_parameter": legend_parameter,
-                "x_dim": x_dim,
-                "y_dim": y_dim,
-                "width": width,
-                "height": height,
-                "name": name,
-                "output_subdir": output_subdir,
-                "return_visualization_set": return_visualization_set,
-                "energy_run_target": energy_run_target,
-                "run_id": run_id,
-                "output_name": output_name,
-                "collection_index": collection_index,
-                "run_period_index": run_period_index,
-                "data_collection": data_collection,
-                "data_collection_target": data_collection_target,
-                "series": series,
-                "time_interval": time_interval,
-                "chart_title": chart_title,
-                "y_axis_title": y_axis_title,
-                "stack": stack,
-                "percentile": percentile,
-                "time_marks": time_marks,
-                "temperature_target": temperature_target,
-                "relative_humidity_target": relative_humidity_target,
-                "strategy_layers": strategy_layers,
-                "average_pressure": average_pressure,
-                "base_point": base_point,
-                "min_temperature": min_temperature,
-                "max_temperature": max_temperature,
-                "max_humidity_ratio": max_humidity_ratio,
-                "use_ip": use_ip,
-                "z": z,
-                "plot_wet_bulb": plot_wet_bulb,
-                "direction_data_collection": direction_data_collection,
-                "direction_data_collection_target": direction_data_collection_target,
-                "analysis_data_collection": analysis_data_collection,
-                "analysis_data_collection_target": analysis_data_collection_target,
-                "direction_count": direction_count,
-                "calm_threshold": calm_threshold,
-                "analysis_period": analysis_period,
-                "north": north,
-                "show_zeros": show_zeros,
-                "frequency_labels": frequency_labels,
-                "z_dim": z_dim,
-                "reverse_y": reverse_y,
-                "custom_hours": custom_hours,
-                "y_axis_min": y_axis_min,
-                "y_axis_max": y_axis_max,
-                "comfort_polygon": comfort_polygon,
-                "include_passive_strategies": include_passive_strategies,
-                "passive_strategy_parameters": passive_strategy_parameters,
-                "passive_strategies": passive_strategies,
-                "incident_irradiance_target": incident_irradiance_target,
-                "outdoor_temperature_target": outdoor_temperature_target,
-                "operative_temperature_target": operative_temperature_target,
-                "air_temperature_target": air_temperature_target,
-                "mean_radiant_temperature_target": mean_radiant_temperature_target,
-                "air_speed_target": air_speed_target,
-                "wind_speed_target": wind_speed_target,
-                "comfort_parameter": comfort_parameter,
-                "min_prevailing": min_prevailing,
-                "max_prevailing": max_prevailing,
-                "min_operative": min_operative,
-                "max_operative": max_operative,
-            }
-        )
-        pixel_width = params.pop("width", None)
-        pixel_height = params.pop("height", None)
-
-        def _finish(res: dict[str, Any]) -> ArtifactResultModel:
-            if pixel_width is not None or pixel_height is not None:
-                res.setdefault("summary_view", {})["export_dimensions_note"] = (
-                    f"Chart geometry uses model units (x_dim/y_dim); passed pixel hints "
-                    f"width={pixel_width}, height={pixel_height} apply when exporting via "
-                    "LB_Export_Visualization_Set(export_format='svg'|'png', width=..., height=...)."
-                )
-            return validate_output(ArtifactResultModel, res)
-
-        dumped_energy_run_target = params["energy_run_target"]
-        dumped_dc_target = params["data_collection_target"]
-        dumped_dc = params["data_collection"]
-        dumped_series = params["series"]
-        coerced_legend = coerce_legend_parameter_dict(params["legend_parameter"])
-        chart_type = params["chart_type"]
-        export_format = params["export_format"]
-        garden_root = params["garden_root"]
-        x_dim = params["x_dim"]
-        y_dim = params["y_dim"]
-        name = params["name"]
-        output_subdir = params["output_subdir"]
-        return_visualization_set = params["return_visualization_set"]
-        run_id = params["run_id"]
-        output_name = params["output_name"]
-        collection_index = params["collection_index"]
-        run_period_index = params["run_period_index"]
-        time_interval = params["time_interval"]
-        chart_title = params["chart_title"]
-        y_axis_title = params["y_axis_title"]
-        stack = params["stack"]
-        percentile = params["percentile"]
-        time_marks = params["time_marks"]
-        z_dim = params["z_dim"]
-        reverse_y = params["reverse_y"]
-        custom_hours = params["custom_hours"]
-        y_axis_min = params["y_axis_min"]
-        y_axis_max = params["y_axis_max"]
-
-        if chart_type == "hourly_plot":
-            chart_name = name or (
-                "energy_result_hourly_plot"
-                if (dumped_energy_run_target is not None or run_id is not None or output_name is not None)
-                else "data_collection_hourly_plot"
-            )
-            is_sql_input = (
-                dumped_dc is None
-                and dumped_dc_target is None
-                and (dumped_energy_run_target is not None or run_id is not None or output_name is not None)
-            )
-            if is_sql_input:
-                if not output_name:
-                    raise ValueError(
-                        "output_name is required for Energy SQL hourly_plot."
-                    )
-                root = _require_garden_root(garden_root, "Energy SQL hourly_plot")
-                if (
-                    export_format == "html"
-                    and coerced_legend is None
-                    and x_dim is None
-                    and y_dim is None
-                    and run_period_index is None
-                ):
-                    return _finish(
-                        energy_result_hourly_plot_to_html(
-                            garden_root=root,
-                            run_target=dumped_energy_run_target,
-                            run_id=run_id,
-                            output_name=output_name,
-                            collection_index=collection_index,
-                            name=chart_name,
-                            output_subdir=output_subdir or "artifacts/energy/results/html",
-                        )
-                    )
-                dumped_dc = _extract_energy_hourly_collection(
-                    garden_root=root,
-                    energy_run_target=dumped_energy_run_target,
-                    run_id=run_id,
-                    output_name=output_name,
-                    collection_index=collection_index,
-                    run_period_index=run_period_index,
-                )
-
-            if export_format == "html":
-                root = _require_garden_root(garden_root, "hourly_plot HTML export")
-                return _finish(
-                    data_collection_hourly_plot_to_html(
-                        garden_root=root,
-                        data_collection=dumped_dc,
-                        data_collection_target=dumped_dc_target,
-                        legend_parameter=coerced_legend,
-                        x_dim=x_dim,
-                        y_dim=y_dim,
-                        z_dim=z_dim,
-                        reverse_y=reverse_y,
-                        custom_hours=custom_hours,
-                        name=chart_name,
-                        output_subdir=output_subdir or "artifacts/visualization/datacollections/html",
-                    )
-                )
-            return _finish(
-                data_collection_hourly_plot_to_visualization_set(
-                    data_collection=dumped_dc,
-                    data_collection_target=dumped_dc_target,
-                    garden_root=garden_root,
-                    legend_parameter=coerced_legend,
-                    x_dim=x_dim,
-                    y_dim=y_dim,
-                    z_dim=z_dim,
-                    reverse_y=reverse_y,
-                    custom_hours=custom_hours,
-                    name=chart_name,
-                    return_visualization_set=return_visualization_set,
-                )
-            )
-
-        if chart_type == "monthly_chart":
-            if not dumped_series:
-                raise ValueError("series must include at least one entry for monthly_chart.")
-            is_sql_series = (
-                dumped_energy_run_target is not None
-                or run_id is not None
-                or any(
-                    isinstance(item, dict)
-                    and "output_name" in item
-                    and "data_collection" not in item
-                    and "data_collection_target" not in item
-                    for item in dumped_series
-                )
-            )
-            chart_name = name or (
-                "energy_result_monthly_chart"
-                if is_sql_series
-                else "data_collection_monthly_chart"
-            )
-            effective_time_interval = time_interval
-            resolved_series = dumped_series
-            if is_sql_series:
-                root = _require_garden_root(garden_root, "Energy SQL monthly_chart")
-                if (
-                    export_format == "html"
-                    and coerced_legend is None
-                    and x_dim is None
-                    and y_dim is None
-                ):
-                    return _finish(
-                        energy_result_monthly_chart_to_html(
-                            garden_root=root,
-                            series=dumped_series,
-                            run_target=dumped_energy_run_target,
-                            run_id=run_id,
-                            time_interval=time_interval,
-                            chart_title=chart_title,
-                            y_axis_title=y_axis_title,
-                            stack=stack,
-                            percentile=percentile,
-                            time_marks=time_marks,
-                            name=chart_name,
-                            output_subdir=output_subdir or "artifacts/energy/results/html",
-                        )
-                    )
-                resolved_series = _extract_energy_monthly_series(
-                    garden_root=root,
-                    energy_run_target=dumped_energy_run_target,
-                    run_id=run_id,
-                    series=dumped_series,
-                    time_interval=time_interval,
-                )
-                effective_time_interval = "as_is"
-
-            if export_format == "html":
-                root = _require_garden_root(garden_root, "monthly_chart HTML export")
-                return _finish(
-                    data_collection_monthly_chart_to_html(
-                        garden_root=root,
-                        series=resolved_series,
-                        time_interval=effective_time_interval,
-                        chart_title=chart_title,
-                        y_axis_title=y_axis_title,
-                        stack=stack,
-                        percentile=percentile,
-                        time_marks=time_marks,
-                        y_axis_min=y_axis_min,
-                        y_axis_max=y_axis_max,
-                        legend_parameter=coerced_legend,
-                        x_dim=x_dim,
-                        y_dim=y_dim,
-                        name=chart_name,
-                        output_subdir=output_subdir or "artifacts/visualization/datacollections/html",
-                    )
-                )
-            return _finish(
-                data_collection_monthly_chart_to_visualization_set(
-                    series=resolved_series,
-                    garden_root=garden_root,
-                    time_interval=effective_time_interval,
-                    chart_title=chart_title,
-                    y_axis_title=y_axis_title,
-                    stack=stack,
-                    percentile=percentile,
-                    time_marks=time_marks,
-                    y_axis_min=y_axis_min,
-                    y_axis_max=y_axis_max,
-                    legend_parameter=coerced_legend,
-                    x_dim=x_dim,
-                    y_dim=y_dim,
-                    name=chart_name,
-                    return_visualization_set=return_visualization_set,
-                )
-            )
-
-        if chart_type == "psychrometric_chart":
-            root = _require_garden_root(garden_root, "psychrometric_chart")
-            dumped_temp_target = params["temperature_target"]
-            dumped_rh_target = params["relative_humidity_target"]
-            if dumped_temp_target is None or dumped_rh_target is None:
-                raise ValueError(
-                    "temperature_target and relative_humidity_target are required for psychrometric_chart."
-                )
-            chart_name = name or "psychrometric_chart"
-            res = psychrometric_chart_to_visualization_set(
-                garden_root=root,
-                temperature_target=dumped_temp_target,
-                relative_humidity_target=dumped_rh_target,
-                strategy_layers=_coerce_strategy_layers(params["strategy_layers"]),
-                comfort_polygon=params["comfort_polygon"],
-                include_passive_strategies=params["include_passive_strategies"],
-                passive_strategy_parameters=params["passive_strategy_parameters"],
-                passive_strategies=params["passive_strategies"],
-                incident_irradiance_target=params["incident_irradiance_target"],
-                outdoor_temperature_target=params["outdoor_temperature_target"],
-                mean_radiant_temperature_target=params["mean_radiant_temperature_target"],
-                air_speed_target=params["air_speed_target"],
-                wind_speed_target=params["wind_speed_target"],
-                comfort_parameter=params["comfort_parameter"],
-                average_pressure=params["average_pressure"],
-                legend_parameter=coerced_legend,
-                base_point=params["base_point"],
-                x_dim=1 if x_dim is None else x_dim,
-                y_dim=1500 if y_dim is None else y_dim,
-                min_temperature=params["min_temperature"],
-                max_temperature=params["max_temperature"],
-                max_humidity_ratio=params["max_humidity_ratio"],
-                use_ip=params["use_ip"],
-                z=params["z"],
-                plot_wet_bulb=params["plot_wet_bulb"],
-                name=chart_name,
-                return_visualization_set=True if export_format == "html" else return_visualization_set,
-            )
-            if export_format == "html":
-                return _finish(
-                    visualization_set_to_html(
-                        garden_root=root,
-                        visualization_set=res["visualization_set"],
-                        name=chart_name,
-                        output_subdir=output_subdir or "artifacts/visualization/html",
-                    )
-                )
-            return _finish(res)
-
-        if chart_type == "adaptive_chart":
-            root = _require_garden_root(garden_root, "adaptive_chart")
-            effective_outdoor = params["outdoor_temperature_target"] or params["temperature_target"]
-            if effective_outdoor is None:
-                raise ValueError(
-                    "outdoor_temperature_target is required for adaptive_chart."
-                )
-            chart_name = name or "adaptive_chart"
-            res = adaptive_chart_to_visualization_set(
-                garden_root=root,
-                outdoor_temperature_target=effective_outdoor,
-                operative_temperature_target=params["operative_temperature_target"],
-                air_temperature_target=params["air_temperature_target"],
-                mean_radiant_temperature_target=params["mean_radiant_temperature_target"],
-                air_speed_target=params["air_speed_target"],
-                relative_humidity_target=params["relative_humidity_target"],
-                wind_speed_target=params["wind_speed_target"],
-                comfort_parameter=params["comfort_parameter"],
-                comfort_polygon=params["comfort_polygon"],
-                include_passive_strategies=params["include_passive_strategies"],
-                passive_strategy_parameters=params["passive_strategy_parameters"],
-                passive_strategies=params["passive_strategies"],
-                incident_irradiance_target=params["incident_irradiance_target"],
-                average_pressure=params["average_pressure"],
-                strategy_layers=_coerce_strategy_layers(params["strategy_layers"]),
-                legend_parameter=coerced_legend,
-                base_point=params["base_point"],
-                x_dim=1 if x_dim is None else x_dim,
-                y_dim=1 if y_dim is None else y_dim,
-                min_prevailing=params["min_prevailing"],
-                max_prevailing=params["max_prevailing"],
-                min_operative=params["min_operative"],
-                max_operative=params["max_operative"],
-                use_ip=params["use_ip"],
-                z=params["z"],
-                name=chart_name,
-                return_visualization_set=True if export_format == "html" else return_visualization_set,
-            )
-            if export_format == "html":
-                return _finish(
-                    visualization_set_to_html(
-                        garden_root=root,
-                        visualization_set=res["visualization_set"],
-                        name=chart_name,
-                        output_subdir=output_subdir or "artifacts/visualization/html",
-                    )
-                )
-            return _finish(res)
-
-        root = _require_garden_root(garden_root, "windrose")
-        chart_name = name or "wind_rose"
-        res = windrose_to_visualization_set(
-            garden_root=root,
-            direction_data_collection=params["direction_data_collection"],
-            direction_data_collection_target=params["direction_data_collection_target"],
-            analysis_data_collection=params["analysis_data_collection"],
-            analysis_data_collection_target=params["analysis_data_collection_target"],
-            direction_count=params["direction_count"],
-            calm_threshold=params["calm_threshold"],
-            analysis_period=params["analysis_period"],
-            north=params["north"],
-            show_zeros=params["show_zeros"],
-            frequency_labels=params["frequency_labels"],
-            legend_parameter=coerced_legend,
-            name=chart_name,
-            return_visualization_set=True if export_format == "html" else return_visualization_set,
-        )
-        if export_format == "html":
-            return _finish(
-                visualization_set_to_html(
-                    garden_root=root,
-                    visualization_set=res["visualization_set"],
-                    name=chart_name,
-                    output_subdir=output_subdir or "artifacts/visualization/html",
-                )
-            )
-        return _finish(res)
 
     @mcp.tool(
         name="LB_Sky_To_Visualization_Set",
+        annotations=LOCAL_WRITE,
         tags={"ladybug", "visualization", "visualization-set", "sunpath", "skydome", "radiation-dome", "sky"},
         timeout=45,
     )
@@ -1212,6 +877,17 @@ def register(mcp: FastMCP) -> None:
         ] = True,
     ) -> MutationResultModel:
         """Generate a Sunpath, SkyDome, RadiationDome, RadiationRose, WindProfile, ViewSphere, or Compass VisualizationSet."""
+        from garden.visualize.artifacts import coerce_legend_parameter_dict
+        from garden.visualize.sky import (
+            compass_to_visualization_set,
+            sky_matrix_to_radiation_dome_visualization_set,
+            sky_matrix_to_radiation_rose_visualization_set,
+            sky_matrix_to_skydome_visualization_set,
+            sunpath_to_visualization_set,
+            view_sphere_to_visualization_set,
+            wind_profile_to_visualization_set,
+        )
+
         coerced_legend = coerce_legend_parameter_dict(dump_input(legend_parameter))
         coerced_legends = (
             [coerce_legend_parameter_dict(dump_input(lp)) for lp in legend_parameters]
@@ -1380,6 +1056,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="LB_Compose_Visualization_Sets",
+        annotations=LOCAL_WRITE,
         tags={"ladybug", "visualization", "visualization-set", "compose", "overlay", "target"},
         timeout=30,
     )
@@ -1430,6 +1107,11 @@ def register(mcp: FastMCP) -> None:
         ] = True,
     ) -> MutationResultModel:
         """Compose VisualizationSets or overlay an analysis layer onto a model-context set."""
+        from garden.visualize.honeybee import (
+            compose_model_analysis_visualization_set,
+            compose_visualization_sets,
+        )
+
         dumped_model_context = dump_target(model_context_target)
         dumped_analysis_vs = dump_target(analysis_visualization_set_target)
         dumped_vis_targets = dump_targets(visualization_set_targets)
@@ -1476,6 +1158,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="LB_Export_Visualization_Set",
+        annotations=LOCAL_WRITE,
         tags={"ladybug", "visualization", "visualization-set", "export", "html", "svg", "vtkjs", "artifact"},
         timeout=60,
     )
@@ -1542,6 +1225,8 @@ def register(mcp: FastMCP) -> None:
         ] = True,
     ) -> ArtifactResultModel:
         """Export a VisualizationSet dictionary or Garden target to HTML, SVG, VTKJS, PNG, VTK, VTP, VSF, or PKL."""
+        from garden.visualize.artifacts import export_visualization_set
+
         return validate_output(
             ArtifactResultModel,
             export_visualization_set(
@@ -1565,6 +1250,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="LB_Data_Collection_To_File",
+        annotations=LOCAL_WRITE,
         tags={"ladybug", "data-collection", "export", "json", "csv", "pkl", "artifact"},
         timeout=30,
     )
@@ -1603,6 +1289,8 @@ def register(mcp: FastMCP) -> None:
         ] = "artifacts/data_collections",
     ) -> ArtifactResultModel:
         """Export one or more Ladybug DataCollection dicts or targets to a JSON, CSV, or PKL artifact."""
+        from garden.data_collection import export_data_collection_file
+
         return validate_output(
             ArtifactResultModel,
             export_data_collection_file(
@@ -1620,6 +1308,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="LB_Run_Solar_Geometry_Study",
+        annotations=EXTERNAL_ACTION,
         tags={
             "ladybug",
             "ladybug-radiance",
@@ -1645,6 +1334,7 @@ def register(mcp: FastMCP) -> None:
             Literal[
                 "direct_sun",
                 "radiation",
+                "radiation_batch",
                 "solar_envelope",
                 "sky_intersection",
                 "view_sphere",
@@ -1695,6 +1385,10 @@ def register(mcp: FastMCP) -> None:
         sky_matrix_target: Annotated[
             SkyTargetRef | None,
             Field(description="Garden SkyMatrix target for radiation or sky_intersection studies."),
+        ] = None,
+        sky_specs: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="List of sky specification dicts for study_type='radiation_batch' (reusing intersection matrix when geometry/north/sky density match)."),
         ] = None,
         weather_target: Annotated[
             WeatherTargetRef | None,
@@ -1897,6 +1591,9 @@ def register(mcp: FastMCP) -> None:
         ] = True,
     ) -> MutationResultModel:
         """Run DirectSunStudy, RadiationStudy, SolarEnvelope, SkyIntersection, ViewSphere, ShadeBenefit, ThermalShadeBenefit, SurfaceRayTracing, ViewPercent, or ViewRose study."""
+        from garden.solar_studies import run_solar_geometry_study
+        from garden.visualize.artifacts import coerce_legend_parameter_dict
+
         return validate_output(
             MutationResultModel,
             run_solar_geometry_study(
@@ -1912,6 +1609,7 @@ def register(mcp: FastMCP) -> None:
                 grid_size=grid_size,
                 vectors=vectors,
                 sky_matrix_target=dump_target(sky_matrix_target),
+                sky_specs=dump_input(sky_specs),
                 weather_target=dump_target(weather_target),
                 epw_path=epw_path,
                 location=location,

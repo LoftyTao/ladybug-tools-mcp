@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from garden.manifest import GardenManifest, garden_lock
-from ladybug_tools_mcp.contracts import (
+from garden.contracts import (
     make_garden_version_target,
     make_persistence_receipt,
     make_report,

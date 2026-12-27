@@ -8,20 +8,135 @@ from pathlib import Path
 from typing import Any
 
 from garden.manifest import GardenManifest, write_json_file
+from garden.targets import ModelTarget
 from garden.paths import (
     reject_windows_alias,
     require_garden_root,
+    resolve_contained_path,
     slugify_name,
     to_posix_relative,
     validate_portable_file_name,
 )
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 
 _MODEL_SUFFIXES = {
     "honeybee": ".hbjson",
     "dragonfly": ".dfjson",
     "fairyfly": ".ffjson",
 }
+
+
+def normalize_domain_model_target(value: Any, *, domain: str | None = None) -> tuple[str, dict[str, Any]]:
+    """Normalize aliases without inventing an identity for an empty target."""
+    if not isinstance(value, dict) or not value:
+        raise ValueError("model_target must be a non-empty model target dictionary.")
+    kind = value.get("target_type")
+    resolved = domain.strip().lower() if domain is not None else str(kind).removesuffix("_model")
+    if resolved not in _MODEL_SUFFIXES or kind != f"{resolved}_model":
+        raise ValueError("model_target type must match the requested Honeybee, Dragonfly or Fairyfly domain.")
+    if resolved == "fairyfly" and "id" not in value:
+        value = {**value, "id": value.get("model_identifier")}
+    return resolved, ModelTarget.normalize(value, resolved)
+
+
+def resolve_garden_model_target(
+    garden_root: str | Path,
+    model_target: Any,
+    *,
+    domain: str | None = None,
+    manifest: GardenManifest | None = None,
+    allow_base_fallback: bool = False,
+) -> tuple[GardenManifest, str, dict[str, Any]]:
+    """Resolve a short or complete target to the one registered Garden file."""
+    root = Path(garden_root).expanduser().resolve()
+    manifest = manifest or GardenManifest.read(root)
+    if model_target is None and allow_base_fallback and domain in _MODEL_SUFFIXES:
+        model_target = getattr(manifest, f"base_{domain}_model")
+        if model_target is None:
+            raise ValueError(f"Garden has no base {domain.title()} model. Create or set one first.")
+    domain, request = normalize_domain_model_target(model_target, domain=domain)
+    if request.get("garden_id", manifest.garden_id) != manifest.garden_id:
+        raise ValueError(f"{domain.title()} model target belongs to a different Garden.")
+    identifier = request["id"]
+
+    def matches(item: dict[str, Any]) -> bool:
+        return item.get("domain") == domain and identifier in (item.get("id"), item.get("model_identifier"))
+
+    candidates = [item for item in manifest.models if matches(item)]
+    # Older Gardens may only have a base-model entry.
+    base = getattr(manifest, f"base_{domain}_model")
+    if not candidates and base and matches(base):
+        candidates = [base]
+    if len(candidates) != 1:
+        reason = "ambiguous" if candidates else "not registered"
+        raise ValueError(f"{domain.title()} model {identifier!r} is {reason} in this Garden.")
+    _, registered = normalize_domain_model_target(candidates[0], domain=domain)
+    if registered.get("garden_id", manifest.garden_id) != manifest.garden_id:
+        raise ValueError("Registered model belongs to a different Garden.")
+    path = resolve_contained_path(root, registered.get("path"), label="Registered model path")
+    if "path" in request and resolve_contained_path(root, request["path"], label="Model target path") != path:
+        raise ValueError(f"Model target path does not match registered path {registered['path']!r}.")
+    if not path.is_file():
+        raise ValueError(f"{domain.title()} model file not found in Garden: {registered['path']}")
+    return manifest, domain, {**registered, "garden_id": manifest.garden_id}
+
+
+def validate_object_target_ownership(
+    target: dict[str, Any],
+    *,
+    manifest: GardenManifest,
+    expected_domain: str,
+    expected_model_identifier: str | None = None,
+    label: str = "target",
+) -> None:
+    """Validate identity before looking up a local ID, even for single-object edits."""
+    if not isinstance(target, dict) or target.get("domain") != expected_domain:
+        raise ValueError(f"{label} must reference domain {expected_domain!r}.")
+    owner = target.get("model_identifier")
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError(f"{label}.model_identifier is required.")
+    if target.get("garden_id", manifest.garden_id) != manifest.garden_id:
+        raise ValueError(f"{label} belongs to a different Garden.")
+    if expected_model_identifier is not None and owner != expected_model_identifier:
+        raise ValueError(f"{label} belongs to {expected_domain.title()} model {owner!r}, expected {expected_model_identifier!r}.")
+    if target.get("model_target") is not None:
+        _, embedded = normalize_domain_model_target(target["model_target"], domain=expected_domain)
+        if embedded["id"] != owner or embedded.get("garden_id", manifest.garden_id) != manifest.garden_id:
+            raise ValueError(f"{label}.model_target conflicts with its owner.")
+
+
+def resolve_model_target_for_object_targets(
+    garden_root: Path,
+    *,
+    domain: str,
+    model_target: dict[str, Any] | None = None,
+    object_targets: Sequence[dict[str, Any]] = (),
+    target_labels: Sequence[str] | None = None,
+    manifest: GardenManifest | None = None,
+) -> tuple[GardenManifest, dict[str, Any]]:
+    """Prefer explicit selection, then object ownership, then the base model."""
+    manifest = manifest or GardenManifest.read(garden_root)
+    labels = target_labels if target_labels is not None else [
+        "target" if len(object_targets) == 1 else f"targets[{i}]" for i in range(len(object_targets))
+    ]
+    requested_id = None
+    if model_target is not None:
+        _, requested = normalize_domain_model_target(model_target, domain=domain)
+        requested_id = requested["id"]
+    owners = set()
+    for target, label in zip(object_targets, labels, strict=True):
+        validate_object_target_ownership(
+            target, manifest=manifest, expected_domain=domain, expected_model_identifier=requested_id, label=label
+        )
+        owners.add(target["model_identifier"])
+    if len(owners) > 1:
+        raise ValueError(f"Targets identify different {domain.title()} models: {sorted(owners)}.")
+    if model_target is None and owners:
+        model_target = _model_target_for_manifest(manifest.garden_id, owners.pop(), domain)
+    _, _, resolved = resolve_garden_model_target(
+        garden_root, model_target, domain=domain, manifest=manifest, allow_base_fallback=True
+    )
+    return manifest, resolved
 
 
 def _model_filename(identifier: str, domain: str) -> str:
@@ -48,49 +163,15 @@ def _model_target_for_manifest(
     return target
 
 
-def _resolve_model_target(
-    garden_root: Path,
-    model_target: dict[str, Any] | None,
-    *,
-    domain: str,
-    normalize_target: Callable[[Any], dict[str, Any]],
-) -> tuple[GardenManifest, dict[str, Any]]:
-    model_kind = f"{domain.title()} model"
-    manifest = GardenManifest.read(garden_root)
-    model_target = model_target or getattr(manifest, f"base_{domain}_model")
-    if not model_target:
-        raise ValueError(
-            f"Garden has no base {model_kind}. Create or set a {model_kind} first."
-        )
-    model_target = normalize_target(model_target)
-    if model_target.get("domain") != domain:
-        raise ValueError(f"Only {model_kind} targets are supported by this tool.")
-    return manifest, model_target
-
-
 def _load_model(
     garden_root: Path,
     model_target: dict[str, Any],
     *,
-    normalize_target: Callable[[Any], dict[str, Any]],
     target_kind: str,
     loader: Callable[[Path], Any],
 ) -> Any:
-    model_kind = f"{target_kind.title()} model"
-    target = normalize_target(model_target)
-    path_value = target.get("path")
-    if not isinstance(path_value, str) or not path_value:
-        raise ValueError(f"{model_kind} target requires a Garden-relative path.")
-    path = Path(path_value)
-    if path.is_absolute():
-        raise ValueError(f"{model_kind} target path must be Garden-relative.")
-    root = garden_root.expanduser().resolve()
-    path = (root / path).resolve()
-    try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"{model_kind} target path must stay inside the Garden.") from exc
-    return loader(path)
+    _, _, registered = resolve_garden_model_target(garden_root, model_target, domain=target_kind)
+    return loader(resolve_contained_path(garden_root, registered["path"], label="Model path"))
 
 
 def _save_model(
@@ -103,6 +184,7 @@ def _save_model(
     set_base: bool,
     set_default_base: bool = True,
     staged_writes: Mapping[str, bytes] | None = None,
+    staged_deletes: Sequence[str] = (),
 ) -> tuple[dict[str, Any], str]:
     model_kind = f"{domain.title()} model"
     persisted_path = (
@@ -130,6 +212,7 @@ def _save_model(
     manifest.write(
         garden_root,
         staged_writes={**(staged_writes or {}), persisted_path: content},
+        staged_deletes=staged_deletes,
     )
     return target, persisted_path
 

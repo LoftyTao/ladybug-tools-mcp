@@ -78,6 +78,10 @@ _SDK_CONFIG_TEMPLATES: dict[str, dict[str, Any]] = {
         "standards_extension_folders": [],
         "defaults_file": "",
     },
+    "ladybug_radiance": {
+        "__comment__": "Managed by lbt-mcp runtime sync. Do not edit manually.",
+        "radiance_path": "",
+    },
     "honeybee_radiance": {
         "__comment__": "Managed by lbt-mcp runtime sync. Do not edit manually.",
         "radiance_path": "",
@@ -141,33 +145,6 @@ def resolve_home_dir(
     if isinstance(record, dict) and isinstance(record.get("home"), str) and record["home"].strip():
         return Path(record["home"].strip()).expanduser().resolve()
     return default_home_dir()
-
-
-def safe_ascii_temp_dir(garden_root: Path, run_name: str) -> Path:
-    """Return a pure-ASCII temp directory for simulation workers on Windows."""
-    resolved_root = Path(garden_root).expanduser().resolve()
-    direct = (resolved_root / "tmp" / run_name).resolve()
-    direct.relative_to(resolved_root)
-    if str(direct).isascii():
-        direct.mkdir(parents=True, exist_ok=True)
-        return direct
-
-    digest = hashlib.sha1(f"{resolved_root}\0{run_name}".encode()).hexdigest()[:12]
-    candidates: list[Path] = []
-    lbt_home = os.environ.get("LADYBUG_TOOLS_MCP_HOME")
-    if isinstance(lbt_home, str) and lbt_home.strip():
-        candidates.append(Path(lbt_home.strip()).expanduser().resolve() / "tmp" / "runs" / digest)
-    candidates.append(Path(tempfile.gettempdir()).resolve() / "lbt_mcp_runs" / digest)
-    sys_drive = (os.environ.get("SystemDrive") or "C:").rstrip("\\/")
-    candidates.append(
-        (Path(f"{sys_drive}{os.sep}") if os.name == "nt" else Path("/tmp")) / "lbt_mcp_tmp" / digest
-    )
-    for cand in candidates:
-        if str(cand).isascii():
-            cand.mkdir(parents=True, exist_ok=True)
-            return cand
-    direct.mkdir(parents=True, exist_ok=True)
-    return direct
 
 
 def runtime_config_path(home: str | Path | None = None) -> Path:
@@ -537,6 +514,10 @@ def _expected_sdk_configs(home: Path, raw_config: dict[str, Any]) -> dict[str, d
             "standards_extension_folders": hb_ext,
             "defaults_file": defaults_file,
         },
+        "ladybug_radiance": {
+            **_SDK_CONFIG_TEMPLATES["ladybug_radiance"],
+            "radiance_path": rad_root,
+        },
         "honeybee_radiance": {
             **_SDK_CONFIG_TEMPLATES["honeybee_radiance"],
             "radiance_path": rad_root,
@@ -634,7 +615,6 @@ def _update_pyvenv_cfg(cfg_path: Path, py_home: Path) -> bool:
 def _sync_current_skills(home: Path) -> str | None:
     active_skills = home / "app" / "current" / "skills"
     current_skill = active_skills / "ladybug-tools"
-    legacy_skill = active_skills / "ladybug-tools-mcp-use"
     if current_skill.is_dir():
         return str(current_skill)
     current_json = home / "app" / "current.json"
@@ -653,15 +633,11 @@ def _sync_current_skills(home: Path) -> str | None:
                 if cand.is_dir():
                     source_skill = cand
     if source_skill is None and (home / "app" / "releases").is_dir():
-        for name in (current_skill.name, legacy_skill.name):
-            candidates = sorted((home / "app" / "releases").glob(f"*/skills/{name}"), reverse=True)
-            source_skill = next((candidate for candidate in candidates if candidate.is_dir()), None)
-            if source_skill is not None:
-                break
-    if source_skill is None or source_skill.name == legacy_skill.name:
-        current_skill = legacy_skill
-        if current_skill.is_dir():
-            return str(current_skill)
+        candidates = sorted(
+            (home / "app" / "releases").glob(f"*/skills/{current_skill.name}"),
+            reverse=True,
+        )
+        source_skill = next((candidate for candidate in candidates if candidate.is_dir()), None)
     if source_skill is not None and not (home / "app" / "current").is_symlink():
         current_skill.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source_skill, current_skill, dirs_exist_ok=True)
@@ -714,10 +690,8 @@ def sync_sdk_configs(
     home: str | Path | None = None,
     *,
     site_packages: str | Path | None = None,
-    gardens_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Atomically sync all 5 SDK config.json files and pyvenv.cfg from <home>/config/runtime.json."""
-    del gardens_root  # Gardens path belongs in installation.json, never inside SDK config.json.
+    """Sync installed SDK config.json files and pyvenv.cfg from <home>/config/runtime.json."""
     home_dir = resolve_home_dir(home)
     raw_config = read_runtime_config(home_dir)
     if not runtime_config_path(home_dir).is_file():
@@ -950,14 +924,6 @@ def _ensure_safe_pack_dest(
             checked_dirs.add(cursor)
     if dest.is_symlink():
         raise ValueError(f"Refusing to overwrite symlink file: {dest}")
-
-
-def _validate_rel_pack_path(raw: str, home: Path) -> tuple[str, Path]:
-    pure = _lexical_rel_pack_path(raw)
-    home_res = home.resolve()
-    dest = home_res.joinpath(*pure.parts).resolve()
-    _ensure_safe_pack_dest(home_res, pure, dest)
-    return pure.as_posix(), dest
 
 
 def _sha256_file(path: Path) -> str:
@@ -1331,8 +1297,6 @@ def remove_pack(
         if key in RUNTIME_CONFIG_KEYS:
             prev = prev_vals.get(key)
             runtime_cfg[key] = prev if isinstance(prev, (str, list)) else ""
-    if name == "urbanopt" and "urbanopt_cli_path" not in runtime_updates:
-        runtime_cfg["urbanopt_cli_path"] = ""
 
     receipt_file.unlink(missing_ok=True)
     # Recompute default for urbanopt_cli_path in case files are gone so default doesn't retain it.

@@ -24,6 +24,12 @@ from ladybug_display.visualization import ContextGeometry
 from ladybug_geometry.geometry2d import LineSegment2D, Point2D, Polyline2D
 from ladybug_geometry.geometry3d import LineSegment3D, Plane, Point3D, Polyline3D
 
+from garden.comfort import (
+    build_adaptive_comfort,
+    build_pmv_comfort,
+    build_utci_comfort,
+    comfort_percentages,
+)
 from garden.data_collection import (
     DATA_COLLECTION_TARGET_TYPE,
     data_collection_summary,
@@ -39,8 +45,7 @@ from garden.passive_strategy import (
 )
 from garden.paths import slugify_name
 from garden.visualize.artifacts import coerce_legend_parameter, save_visualization_set
-from garden.visualize.legend import legend_parameter_from_dict
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 def _load_collection(
@@ -297,6 +302,57 @@ def _merge_passive_strategy_params(
     return PassiveStrategyParameters.from_dict(merged or None)
 
 
+def _resolve_hourly_comfort_input(
+    *,
+    garden_root_path: Path,
+    value: Any,
+    expected_length: int,
+    field_name: str,
+) -> tuple[Any, bool]:
+    """Resolve an input for hourly PMV/UTCI calculation.
+
+    Returns ``(hourly_input, is_hourly_eligible)`` where ``is_hourly_eligible``
+    is False when the caller passed a multi-polygon list of distinct scenario
+    parameters (e.g. ``[0.1, 0.5]``) whose length does not match the hourly series.
+    """
+    if value is None:
+        return None, True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value), True
+    if isinstance(value, dict):
+        col = _load_collection(
+            garden_root=garden_root_path, target=value, field_name=field_name
+        )
+        if len(col) == expected_length:
+            return col, True
+        if len(col) == 1:
+            return float(col.values[0]), True
+        return None, False
+    if isinstance(value, (list, tuple)):
+        if len(value) == 0:
+            return None, True
+        if len(value) == 1:
+            return float(value[0]), True
+        if len(value) == expected_length:
+            return [float(v) for v in value], True
+        return None, False
+    return None, False
+
+
+def _align_chart_temp_si(collection: Any) -> Any:
+    header = getattr(collection, "header", None)
+    unit = getattr(header, "unit", "C") if header is not None else "C"
+    if unit != "C" and hasattr(collection, "to_si"):
+        return collection.to_si()
+    return collection
+
+
+def _coerce_hourly_param(template_col: Any, raw_val: Any) -> Any:
+    if isinstance(raw_val, list):
+        return template_col.get_aligned_collection(raw_val)
+    return raw_val
+
+
 def _overlay_pmv_and_strategies(
     *,
     vis_set: Any,
@@ -326,19 +382,22 @@ def _overlay_pmv_and_strategies(
         value=air_val,
         field_name="comfort_polygon.air_speed",
     )
+    met_val = spec.get("met_rate")
     met_rate = _resolve_polygon_numeric_or_seq(
         garden_root_path=garden_root_path,
-        value=spec.get("met_rate"),
+        value=met_val,
         field_name="comfort_polygon.met_rate",
     )
+    clo_val = spec.get("clo_value")
     clo_value = _resolve_polygon_numeric_or_seq(
         garden_root_path=garden_root_path,
-        value=spec.get("clo_value"),
+        value=clo_val,
         field_name="comfort_polygon.clo_value",
     )
+    wme_val = spec.get("external_work")
     external_work = _resolve_polygon_numeric_or_seq(
         garden_root_path=garden_root_path,
-        value=spec.get("external_work"),
+        value=wme_val,
         field_name="comfort_polygon.external_work",
     )
     pmv_par = None
@@ -410,6 +469,94 @@ def _overlay_pmv_and_strategies(
         merge_polygons=merge_polygons,
     )
 
+    stats = dict(eval_res["statistics"])
+    temp_col = chart.temperature
+    rh_col = chart.relative_humidity
+    if hasattr(temp_col, "values") and hasattr(rh_col, "values"):
+        n_pts = len(temp_col)
+        h_rad, ok_rad = _resolve_hourly_comfort_input(
+            garden_root_path=garden_root_path,
+            value=rad_val,
+            expected_length=n_pts,
+            field_name="comfort_polygon.rad_temperature",
+        )
+        h_air, ok_air = _resolve_hourly_comfort_input(
+            garden_root_path=garden_root_path,
+            value=air_val,
+            expected_length=n_pts,
+            field_name="comfort_polygon.air_speed",
+        )
+        h_met, ok_met = _resolve_hourly_comfort_input(
+            garden_root_path=garden_root_path,
+            value=met_val,
+            expected_length=n_pts,
+            field_name="comfort_polygon.met_rate",
+        )
+        h_clo, ok_clo = _resolve_hourly_comfort_input(
+            garden_root_path=garden_root_path,
+            value=clo_val,
+            expected_length=n_pts,
+            field_name="comfort_polygon.clo_value",
+        )
+        h_wme, ok_wme = _resolve_hourly_comfort_input(
+            garden_root_path=garden_root_path,
+            value=wme_val,
+            expected_length=n_pts,
+            field_name="comfort_polygon.external_work",
+        )
+        if ok_rad and ok_air and ok_met and ok_clo and ok_wme:
+            temp_si = _align_chart_temp_si(temp_col)
+            hourly_pmv = build_pmv_comfort(
+                air_temperature=temp_si,
+                relative_humidity=rh_col,
+                rad_temperature=_coerce_hourly_param(temp_si, h_rad),
+                air_speed=_coerce_hourly_param(temp_si, h_air),
+                met_rate=_coerce_hourly_param(temp_si, h_met),
+                clo_value=_coerce_hourly_param(temp_si, h_clo),
+                external_work=_coerce_hourly_param(temp_si, h_wme),
+                comfort_parameter=pmv_par,
+            )
+            hourly_pcts = comfort_percentages(hourly_pmv, "PMV")
+            base_mask = [int(v) for v in hourly_pmv.is_comfortable.values]
+            base_pct = float(hourly_pcts["comfortable"])
+            masks = eval_res["masks"]
+            strategy_masks = [
+                masks[s] for s in stats["strategies_added"] if s in masks
+            ]
+            combined_mask = (
+                [1 if any(row) else 0 for row in zip(base_mask, *strategy_masks)]
+                if n_pts
+                else []
+            )
+            total_pct = (sum(combined_mask) / n_pts * 100.0) if n_pts else 0.0
+            time_mult = (
+                stats["baseline_comfort_hours"] / sum(masks["comfort"])
+                if sum(masks["comfort"]) > 0
+                else (
+                    1.0
+                    / float(
+                        getattr(
+                            getattr(temp_si.header, "analysis_period", None),
+                            "timestep",
+                            1,
+                        )
+                        or 1
+                    )
+                )
+            )
+            stats["baseline_comfort_percent"] = base_pct
+            stats["comfort_percent"] = base_pct
+            stats["total_comfort_percent"] = total_pct
+            stats["passive_gain_percent"] = total_pct - base_pct
+            stats["baseline_comfort_hours"] = float(sum(base_mask)) * time_mult
+            stats["total_comfort_hours"] = float(sum(combined_mask)) * time_mult
+            stats["passive_gain_hours"] = float(sum(combined_mask) - sum(base_mask)) * time_mult
+            stats["comfort_percentages"] = hourly_pcts
+            stats["comfort_statistics_source"] = "hourly_pmv_model"
+            stats["boundary_representative_air_speed"] = (
+                float(air_speed[0]) if air_speed else None
+            )
+
     if draw_geometry:
         geos = eval_res["polygon_geometries"]
         comfort_polys = geos["comfort_polygons"]
@@ -449,7 +596,7 @@ def _overlay_pmv_and_strategies(
                     )
                 )
 
-    return eval_res["statistics"]
+    return stats
 
 
 def _overlay_utci_polygons(
@@ -504,6 +651,41 @@ def _overlay_utci_polygons(
         merge_polygons=merge_polygons,
         stress_polygons=stress_spec,
     )
+    stats = dict(eval_res["statistics"])
+    temp_col = chart.temperature
+    rh_col = chart.relative_humidity
+    if hasattr(temp_col, "values") and hasattr(rh_col, "values"):
+        n_pts = len(temp_col)
+        h_rad, ok_rad = _resolve_hourly_comfort_input(
+            garden_root_path=garden_root_path,
+            value=rad_val,
+            expected_length=n_pts,
+            field_name="comfort_polygon.rad_temperature",
+        )
+        h_wind, ok_wind = _resolve_hourly_comfort_input(
+            garden_root_path=garden_root_path,
+            value=wind_val,
+            expected_length=n_pts,
+            field_name="comfort_polygon.wind_speed",
+        )
+        if ok_rad and ok_wind:
+            temp_si = _align_chart_temp_si(temp_col)
+            hourly_utci = build_utci_comfort(
+                air_temperature=temp_si,
+                relative_humidity=rh_col,
+                rad_temperature=_coerce_hourly_param(temp_si, h_rad),
+                wind_speed=_coerce_hourly_param(temp_si, h_wind),
+                comfort_parameter=utci_par,
+            )
+            hourly_pcts = comfort_percentages(hourly_utci, "UTCI")
+            stats["baseline_comfort_percent"] = float(hourly_pcts["comfortable"])
+            stats["comfort_percent"] = float(hourly_pcts["comfortable"])
+            stats["comfort_percentages"] = hourly_pcts
+            stats["comfort_statistics_source"] = "hourly_utci_model"
+            stats["boundary_representative_wind_speed"] = (
+                float(wind_speed[0]) if wind_speed else None
+            )
+
     if draw_geometry:
         comfort_polys = eval_res["comfort_polygons"]
         if len(comfort_polys) == 1:
@@ -543,7 +725,7 @@ def _overlay_utci_polygons(
                     ),
                 )
             )
-    return eval_res["statistics"]
+    return stats
 
 
 def _apply_comfort_polygon(
@@ -832,6 +1014,11 @@ def psychrometric_chart_to_visualization_set(
         name=safe_name,
         source=source,
     )
+    chart_comfort_percentages = (
+        polygon_summary.get("comfort_percentages")
+        if isinstance(polygon_summary, dict)
+        else None
+    )
     summary_view = {
         "garden_target": manifest.target(),
         "source": source,
@@ -844,6 +1031,11 @@ def psychrometric_chart_to_visualization_set(
         "strategy_layers": layer_summaries,
         "comfort_polygon": polygon_summary,
         "passive_strategy_statistics": passive_stats,
+        **(
+            {"comfort_percentages": chart_comfort_percentages}
+            if chart_comfort_percentages is not None
+            else {}
+        ),
         "chart": {
             "average_pressure": pressure,
             "base_point": {"x": chart.base_point.x, "y": chart.base_point.y},
@@ -963,6 +1155,9 @@ def adaptive_chart_to_visualization_set(
 
     chart_x_dim = _positive_number(x_dim, "x_dim")
     chart_y_dim = _positive_number(y_dim, "y_dim")
+    operative_temp: Any = None
+    air_temp: Any = None
+    rad_temp: Any = None
     if operative_temperature_target is not None:
         operative_temp = _load_collection(
             garden_root=garden_root_path,
@@ -1020,6 +1215,21 @@ def adaptive_chart_to_visualization_set(
             "AdaptiveChart requires operative_temperature_target or air_temperature_target."
         )
 
+    # Always compute comfort percentages using the exact hourly Adaptive model (full air_speed
+    # DataCollection when provided), while AdaptiveChart uses the representative scalar air_speed
+    # solely to draw the 2D comfort polygon boundary.
+    hourly_adaptive = build_adaptive_comfort(
+        outdoor_temperature=outdoor_temp,
+        operative_temperature=operative_temp,
+        air_temperature=air_temp,
+        rad_temperature=rad_temp,
+        air_speed=air_speed_col,
+        comfort_parameter=adp_par,
+    )
+    air_speed_varies_hourly = bool(
+        air_speed_col is not None and air_speed_col.min != air_speed_col.max
+    )
+
     collections, legends, layer_summaries = _strategy_layers(
         garden_root=garden_root_path,
         layers=strategy_layers,
@@ -1049,25 +1259,7 @@ def adaptive_chart_to_visualization_set(
         z=z_value,
     )
 
-    percentages = {
-        "comfortable": float(chart.percent_comfortable),
-        "uncomfortable": float(chart.percent_uncomfortable),
-        "neutral": float(
-            chart.percent_neutral
-            if chart.percent_neutral is not None
-            else chart._collection.percent_neutral
-        ),
-        "cold": float(
-            chart.percent_cold
-            if chart.percent_cold is not None
-            else chart._collection.percent_cold
-        ),
-        "hot": float(
-            chart.percent_hot
-            if chart.percent_hot is not None
-            else chart._collection.percent_hot
-        ),
-    }
+    percentages = comfort_percentages(hourly_adaptive, "Adaptive")
 
     polygon_summary: dict[str, Any] | None = None
     passive_stats: dict[str, Any] | None = None
@@ -1117,7 +1309,19 @@ def adaptive_chart_to_visualization_set(
                         ),
                     )
                 )
-                adaptive_fan_pct = float(fan_chart.percent_comfortable)
+                if air_speed_col is not None:
+                    fan_speed_input: Any = air_speed_col.get_aligned_collection(
+                        [max(float(v), float(params.fan_air_speed)) for v in air_speed_col.values]
+                    )
+                else:
+                    fan_speed_input = float(params.fan_air_speed)
+                hourly_fan_adaptive = build_adaptive_comfort(
+                    outdoor_temperature=outdoor_si,
+                    operative_temperature=chart._collection.operative_temperature,
+                    air_speed=fan_speed_input,
+                    comfort_parameter=adp_par,
+                )
+                adaptive_fan_pct = float(hourly_fan_adaptive.percent_comfortable)
                 adaptive_fan_gain_pct = adaptive_fan_pct - percentages["comfortable"]
             except (AssertionError, TypeError, ValueError):
                 pass
@@ -1377,6 +1581,9 @@ def adaptive_chart_to_visualization_set(
         "visualization_set": _visualization_set_summary(visualization_set),
         "visualization_set_target": saved["visualization_set_target"],
         "comfort_percentages": percentages,
+        "comfort_percentages_source": "hourly_adaptive_model",
+        "chart_boundary_representative_air_speed": float(chart.air_speed),
+        "air_speed_varies_hourly": air_speed_varies_hourly,
         "comfort_polygon": polygon_summary,
         "passive_strategy_statistics": passive_stats,
         "strategy_layers": layer_summaries,

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lbt_scene::{
     CaptureReceipt, CaptureRequest, InteractionState, ObjectTargetRef, PROTOCOL_SCHEMA_VERSION,
-    PendingIntent, PinStatus, PresentCommand, SpatialPin, ViewportSnapshot,
+    PinStatus, PresentCommand, SpatialPin,
 };
 
 use crate::atomic::{
@@ -14,9 +14,6 @@ use crate::atomic::{
 };
 
 static PIN_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Relative directory inside a Garden where Web View protocol files live.
-pub const WEB_VIEW_DIR_REL: &str = "tmp/web_view";
 
 /// Relative directory inside a Garden where capture receipts and PNGs live.
 pub const CAPTURES_DIR_REL: &str = "tmp/web_view/captures";
@@ -41,17 +38,11 @@ pub fn capture_request_path(garden_root: &Path) -> PathBuf {
     web_view_dir(garden_root).join("capture_request.json")
 }
 
-/// Resolve `<garden>/tmp/web_view/captures/`.
-pub fn captures_dir(garden_root: &Path) -> PathBuf {
-    web_view_dir(garden_root).join("captures")
-}
-
 /// Polls `<garden>/tmp/web_view/present.json` and `capture_request.json` for agent updates.
 #[derive(Clone, Debug)]
 pub struct GardenWatcher {
     garden_root: PathBuf,
     last_present_revision: Option<u64>,
-    last_present: Option<PresentCommand>,
     last_capture_request_id: Option<String>,
 }
 
@@ -61,7 +52,6 @@ impl GardenWatcher {
         Self {
             garden_root: garden_root.into(),
             last_present_revision: None,
-            last_present: None,
             last_capture_request_id: None,
         }
     }
@@ -69,16 +59,6 @@ impl GardenWatcher {
     /// Return the Garden root path.
     pub fn garden_root(&self) -> &Path {
         &self.garden_root
-    }
-
-    /// Return the most recently observed `present.json` command, if any.
-    pub fn last_present(&self) -> Option<&PresentCommand> {
-        self.last_present.as_ref()
-    }
-
-    /// Return the last seen `present.json` revision, if any.
-    pub fn last_revision(&self) -> Option<u64> {
-        self.last_present_revision
     }
 
     /// Read `<garden>/tmp/web_view/present.json` without advancing watcher state.
@@ -97,7 +77,6 @@ impl GardenWatcher {
         };
         if changed {
             self.last_present_revision = Some(present.revision);
-            self.last_present = Some(present.clone());
             return Ok(Some(present));
         }
         Ok(None)
@@ -337,43 +316,5 @@ impl GardenBridge {
                 pin.updated_at = Some(now);
             }
         })
-    }
-
-    /// Update the live viewport snapshot (`model_path`, `color_by`, `camera`, `section`).
-    pub fn update_viewport(&self, viewport: ViewportSnapshot) -> Result<InteractionState, BridgeError> {
-        self.update_interaction_state(|state| {
-            state.viewport = Some(viewport);
-        })
-    }
-
-    /// Append a UI action intent to `pending_intents`.
-    pub fn push_pending_intent(&self, mut intent: PendingIntent) -> Result<InteractionState, BridgeError> {
-        if intent.created_at.is_none() {
-            intent.created_at = Some(utc_now_iso());
-        }
-        self.update_interaction_state(|state| {
-            state.pending_intents.push(intent);
-        })
-    }
-}
-
-/// Backward-compatible placeholder wrapper kept for skeleton callers.
-#[derive(Clone, Debug)]
-pub struct GardenBridgeStub {
-    pub garden_root: PathBuf,
-    pub last_present: Option<PresentCommand>,
-    pub interaction_state: InteractionState,
-    pub pending_capture: Option<(CaptureRequest, Option<CaptureReceipt>)>,
-}
-
-impl GardenBridgeStub {
-    /// Construct a bridge stub rooted at `garden_root`.
-    pub fn new(garden_root: impl Into<PathBuf>) -> Self {
-        Self {
-            garden_root: garden_root.into(),
-            last_present: None,
-            interaction_state: InteractionState::default(),
-            pending_capture: None,
-        }
     }
 }

@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION, LOCAL_MODIFY
 from ladybug_tools_mcp.contracts import (
     ArtifactTargetRef,
     BuildingModelTargetRef,
@@ -25,6 +26,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_UWG_Properties",
+        annotations=LOCAL_MODIFY,
         description=(
             "Inspect or apply Dragonfly Urban Weather Generator (UWG) extension "
             "properties on a Dragonfly model, Building, or ContextShade target. "
@@ -206,6 +208,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_UWG_Run",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Create UWG simulation parameters, export UWG JSON, or run UWG weather "
             "morphing in a Garden. mode='create_parameter' creates a UWGSimulationParameter; "

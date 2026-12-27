@@ -101,12 +101,12 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--view" => {
                 i += 1;
                 let val = args.get(i).ok_or_else(|| "--view requires a preset name".to_owned())?;
-                out.view = Some(parse_camera_preset(val)?);
+                out.view = Some(CameraPreset::parse(val)?);
             }
             "--color-by" => {
                 i += 1;
                 let val = args.get(i).ok_or_else(|| "--color-by requires a coloring mode".to_owned())?;
-                out.color_by = Some(parse_color_by(val)?);
+                out.color_by = Some(ColorBy::parse(val)?);
             }
             "--section-z" => {
                 i += 1;
@@ -161,36 +161,6 @@ fn parse_positive_u32(raw: &str, flag: &str) -> Result<u32, String> {
         return Err(format!("{flag} must be > 0"));
     }
     Ok(val)
-}
-
-/// Parse a `ColorBy` mode from CLI strings.
-pub fn parse_color_by(raw: &str) -> Result<ColorBy, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "type" | "face_type" => Ok(ColorBy::Type),
-        "boundary_condition" | "boundary" | "bc" => Ok(ColorBy::BoundaryCondition),
-        "story" | "stories" => Ok(ColorBy::Story),
-        "zone" | "zones" => Ok(ColorBy::Zone),
-        "program_type" | "program" => Ok(ColorBy::ProgramType),
-        "construction_set" | "construction" | "constr" => Ok(ColorBy::ConstructionSet),
-        "hvac" => Ok(ColorBy::Hvac),
-        other => Err(format!("unsupported --color-by value: {other}")),
-    }
-}
-
-/// Parse a `CameraPreset` from CLI strings.
-pub fn parse_camera_preset(raw: &str) -> Result<CameraPreset, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "keep" => Ok(CameraPreset::Keep),
-        "fit" => Ok(CameraPreset::Fit),
-        "fit_highlights" | "highlights" => Ok(CameraPreset::FitHighlights),
-        "axon" | "iso" | "ne" | "nw" | "se" | "sw" => Ok(CameraPreset::Axon),
-        "top" | "plan" => Ok(CameraPreset::Top),
-        "north" | "back" => Ok(CameraPreset::North),
-        "south" | "front" => Ok(CameraPreset::South),
-        "east" | "right" => Ok(CameraPreset::East),
-        "west" | "left" => Ok(CameraPreset::West),
-        other => Err(format!("unsupported --view preset: {other}")),
-    }
 }
 
 #[cfg(test)]

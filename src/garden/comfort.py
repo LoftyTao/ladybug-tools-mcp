@@ -31,7 +31,7 @@ from garden.passive_strategy import (
 )
 from garden.ray_intersect import compute_human_to_sky_relation
 from garden.run_energy.config import resolve_garden_weather_epw
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 _METRIC_ALIASES = {
@@ -166,7 +166,8 @@ def _resolve_metric_collection(comfort: Any, metric_name: str, comfort_model: st
     return getattr(comfort, attr_name)
 
 
-def _comfort_percentages(comfort: Any, comfort_model: str) -> dict[str, Any]:
+def comfort_percentages(comfort: Any, comfort_model: str) -> dict[str, Any]:
+    """Extract canonical comfort percentage statistics from an hourly comfort collection."""
     percentages: dict[str, Any] = {}
     for key, attr in (
         ("comfortable", "percent_comfortable"),
@@ -176,8 +177,8 @@ def _comfort_percentages(comfort: Any, comfort_model: str) -> dict[str, Any]:
         ("hot", "percent_hot"),
     ):
         try:
-            percentages[key] = getattr(comfort, attr)
-        except (AttributeError, NotImplementedError):
+            percentages[key] = float(getattr(comfort, attr))
+        except (AttributeError, NotImplementedError, TypeError, ValueError):
             pass
     if comfort_model == "UTCI":
         for attr in (
@@ -193,10 +194,88 @@ def _comfort_percentages(comfort: Any, comfort_model: str) -> dict[str, Any]:
             "percent_extreme_heat_stress",
         ):
             try:
-                percentages[attr.removeprefix("percent_")] = getattr(comfort, attr)
-            except (AttributeError, NotImplementedError):
+                percentages[attr.removeprefix("percent_")] = float(getattr(comfort, attr))
+            except (AttributeError, NotImplementedError, TypeError, ValueError):
                 pass
     return percentages
+
+
+def build_adaptive_comfort(
+    *,
+    outdoor_temperature: Any,
+    operative_temperature: Any = None,
+    air_temperature: Any = None,
+    rad_temperature: Any = None,
+    air_speed: Any = None,
+    comfort_parameter: Any = None,
+) -> Any:
+    """Build an hourly Adaptive comfort collection using full time-varying inputs."""
+    from ladybug_comfort.collection.adaptive import Adaptive
+
+    if operative_temperature is not None:
+        return Adaptive(
+            outdoor_temperature,
+            operative_temperature,
+            air_speed=air_speed,
+            comfort_parameter=comfort_parameter,
+        )
+    if air_temperature is not None:
+        return Adaptive.from_air_and_rad_temp(
+            outdoor_temperature,
+            air_temperature,
+            rad_temperature=rad_temperature,
+            air_speed=air_speed,
+            comfort_parameter=comfort_parameter,
+        )
+    raise ValueError(
+        "Adaptive comfort requires operative_temperature or air_temperature."
+    )
+
+
+def build_pmv_comfort(
+    *,
+    air_temperature: Any,
+    relative_humidity: Any,
+    rad_temperature: Any = None,
+    air_speed: Any = None,
+    met_rate: Any = None,
+    clo_value: Any = None,
+    external_work: Any = None,
+    comfort_parameter: Any = None,
+) -> Any:
+    """Build an hourly PMV comfort collection using full time-varying inputs."""
+    from ladybug_comfort.collection.pmv import PMV
+
+    return PMV(
+        air_temperature,
+        relative_humidity,
+        rad_temperature=rad_temperature,
+        air_speed=air_speed,
+        met_rate=met_rate,
+        clo_value=clo_value,
+        external_work=external_work,
+        comfort_parameter=comfort_parameter,
+    )
+
+
+def build_utci_comfort(
+    *,
+    air_temperature: Any,
+    relative_humidity: Any,
+    rad_temperature: Any = None,
+    wind_speed: Any = None,
+    comfort_parameter: Any = None,
+) -> Any:
+    """Build an hourly UTCI comfort collection using full time-varying inputs."""
+    from ladybug_comfort.collection.utci import UTCI
+
+    return UTCI(
+        air_temperature,
+        relative_humidity,
+        rad_temperature=rad_temperature,
+        wind_speed=wind_speed,
+        comfort_parameter=comfort_parameter,
+    )
 
 
 def _attach_comfort_methodology(
@@ -231,7 +310,7 @@ def _calculate(
     applicable_scope: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     parameter_dict = parameter.to_dict() if parameter is not None else None
-    comfort_summary = _comfort_percentages(comfort, comfort_model)
+    comfort_summary = comfort_percentages(comfort, comfort_model)
     garden_target = GardenManifest.read(Path(garden_root).resolve()).target()
 
     requested_metrics = list(output_metrics) if output_metrics else [metric_attribute]
@@ -402,9 +481,9 @@ def calculate_utci(
             else None
         )
         try:
-            comfort = UTCI(
-                air_temperature,
-                relative_humidity,
+            comfort = build_utci_comfort(
+                air_temperature=air_temperature,
+                relative_humidity=relative_humidity,
                 rad_temperature=rad_temperature,
                 wind_speed=wind_speed,
                 comfort_parameter=parameter,
@@ -483,7 +562,6 @@ def calculate_adaptive(
     return_data_collection: bool = False,
 ) -> dict[str, Any]:
     """Calculate Adaptive comfort from Garden DataCollection targets or weather_target/epw_path."""
-    from ladybug_comfort.collection.adaptive import Adaptive
     from ladybug_comfort.parameter.adaptive import AdaptiveParameter
 
     epw_obj = (
@@ -532,9 +610,9 @@ def calculate_adaptive(
                 target=operative_temperature_target,
                 field_name="operative_temperature_target",
             )
-            comfort = Adaptive(
-                outdoor_temperature,
-                operative_temperature,
+            comfort = build_adaptive_comfort(
+                outdoor_temperature=outdoor_temperature,
+                operative_temperature=operative_temperature,
                 air_speed=air_speed,
                 comfort_parameter=parameter,
             )
@@ -554,9 +632,9 @@ def calculate_adaptive(
                 if mean_radiant_temperature_target is not None
                 else None
             )
-            comfort = Adaptive.from_air_and_rad_temp(
-                outdoor_temperature,
-                air_temp,
+            comfort = build_adaptive_comfort(
+                outdoor_temperature=outdoor_temperature,
+                air_temperature=air_temp,
                 rad_temperature=rad_temp,
                 air_speed=air_speed,
                 comfort_parameter=parameter,
@@ -568,9 +646,9 @@ def calculate_adaptive(
             )
         elif epw_obj is not None:
             operative_temperature = epw_obj.dry_bulb_temperature
-            comfort = Adaptive(
-                outdoor_temperature,
-                operative_temperature,
+            comfort = build_adaptive_comfort(
+                outdoor_temperature=outdoor_temperature,
+                operative_temperature=operative_temperature,
                 air_speed=air_speed,
                 comfort_parameter=parameter,
             )
@@ -740,9 +818,9 @@ def calculate_pmv(
             field_name="air_speed",
         )
         try:
-            comfort = PMV(
-                air_temperature,
-                relative_humidity,
+            comfort = build_pmv_comfort(
+                air_temperature=air_temperature,
+                relative_humidity=relative_humidity,
                 rad_temperature=rad_temperature,
                 air_speed=resolved_air_speed,
                 met_rate=resolved_met_rate,
@@ -3274,6 +3352,9 @@ def calculate_comfort(
 
 
 __all__ = [
+    "build_adaptive_comfort",
+    "build_pmv_comfort",
+    "build_utci_comfort",
     "calculate_adaptive",
     "calculate_comfort",
     "calculate_indoor_solar_mrt",
@@ -3283,4 +3364,5 @@ __all__ = [
     "calculate_pmv",
     "calculate_solarcal",
     "calculate_utci",
+    "comfort_percentages",
 ]

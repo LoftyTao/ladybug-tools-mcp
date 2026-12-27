@@ -20,8 +20,8 @@ from honeybee_energy.ventcool.opening import VentilationOpening
 from honeybee_energy.ventcool.simulation import VentilationSimulationControl
 from ladybug_geometry.geometry3d.pointvector import Point3D
 
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
-from garden.energy.programtypes import _schedule_from_input
+from garden.contracts import make_persistence_receipt, make_report
+from garden.energy._common import _result, _save_library_result, _schedule_from_input
 from garden.honeybee_core.locate import find_object
 from garden.honeybee_core.model_io import (
     load_honeybee_model,
@@ -29,39 +29,6 @@ from garden.honeybee_core.model_io import (
     save_honeybee_model,
 )
 from garden.honeybee_core.targets import normalize_honeybee_object_target
-from garden.libraries.properties import save_garden_properties_library_object
-
-
-def _save_library_result(
-    *,
-    object_dict: dict[str, Any],
-    summary_view: dict[str, Any],
-    message: str,
-    garden_root: str | None,
-    object_family: str,
-    ready_for: str,
-    return_object_dict: bool,
-    identifier: str | None = None,
-) -> dict[str, Any]:
-    result = {
-        "object_dict": object_dict,
-        "summary_view": {**summary_view, "ready_for": ready_for},
-        "report": make_report(status="ok", message=message),
-    }
-    if garden_root:
-        saved = save_garden_properties_library_object(
-            garden_root=garden_root,
-            domain="honeybee_energy",
-            object_family=object_family,
-            object_dict=object_dict,
-            identifier=identifier,
-        )
-        result["target"] = saved["target"]
-        result["persistence_receipt"] = saved["persistence_receipt"]
-        result["summary_view"]["target"] = saved["target"]
-        if not return_object_dict:
-            result.pop("object_dict", None)
-    return result
 
 
 def _control_from_fields(
@@ -252,12 +219,16 @@ def create_zone_ventilation_fan(
     except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
         raise ValueError(f"Invalid zone ventilation fan input. {exc}") from exc
     return _save_library_result(
-        object_dict=fan.to_dict(),
-        summary_view=_zone_ventilation_fan_summary(fan),
-        message=f"Created zone ventilation fan: {fan.identifier}",
+        _result(
+            fan,
+            {
+                **_zone_ventilation_fan_summary(fan),
+                "ready_for": "edit_honeybee_room.zone_ventilation_fans",
+            },
+            f"Created zone ventilation fan: {fan.identifier}",
+        ),
         garden_root=garden_root,
         object_family="zone_ventilation_fan",
-        ready_for="edit_honeybee_room.zone_ventilation_fans",
         return_object_dict=return_object_dict,
     )
 
@@ -288,12 +259,16 @@ def create_pv_properties(
     except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
         raise ValueError(f"Invalid PVProperties input. {exc}") from exc
     return _save_library_result(
-        object_dict=pv.to_dict(),
-        summary_view=_pv_properties_summary(pv),
-        message=f"Created PVProperties: {pv.identifier}",
+        _result(
+            pv,
+            {
+                **_pv_properties_summary(pv),
+                "ready_for": "edit_honeybee_shade.pv_properties",
+            },
+            f"Created PVProperties: {pv.identifier}",
+        ),
         garden_root=garden_root,
         object_family="pv_properties",
-        ready_for="edit_honeybee_shade.pv_properties",
         return_object_dict=return_object_dict,
     )
 
@@ -315,12 +290,17 @@ def create_electric_load_center(
     except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
         raise ValueError(f"Invalid ElectricLoadCenter input. {exc}") from exc
     return _save_library_result(
-        object_dict=load_center.to_dict(),
-        summary_view={**_electric_load_center_summary(load_center), "identifier": identifier},
-        message=f"Created ElectricLoadCenter: {identifier}",
+        _result(
+            load_center,
+            {
+                **_electric_load_center_summary(load_center),
+                "identifier": identifier,
+                "ready_for": "edit_honeybee_model.electric_load_center",
+            },
+            f"Created ElectricLoadCenter: {identifier}",
+        ),
         garden_root=garden_root,
         object_family="electric_load_center",
-        ready_for="edit_honeybee_model.electric_load_center",
         return_object_dict=return_object_dict,
         identifier=identifier,
     )

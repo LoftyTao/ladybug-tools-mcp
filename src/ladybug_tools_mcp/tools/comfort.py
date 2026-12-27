@@ -8,11 +8,12 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from garden.comfort_schemas import (
-    ComfortModelName,
-    DataCollectionAction,
+    ComfortCalculationArgs,
+    DataCollectionAnalysisArgs,
     normalize_comfort_inputs,
     normalize_data_collection_inputs,
 )
+from ladybug_tools_mcp.effects import LOCAL_WRITE
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     DataCollectionTargetRef,
@@ -22,18 +23,37 @@ from ladybug_tools_mcp.contracts import (
     dump_target,
     validate_output,
 )
+from ladybug_tools_mcp.parameters import register_flat_tool
+
+
+def _run_calculate_comfort(raw_args: dict[str, Any]) -> MutationResultModel:
+    from garden.comfort import calculate_comfort as service
+
+    normalized = normalize_comfort_inputs(raw_args)
+    return validate_output(MutationResultModel, service(**normalized))
+
+
+def _run_analyze_data_collection(raw_args: dict[str, Any]) -> MutationResultModel:
+    from garden.data_collection import analyze_data_collection as service
+
+    normalized = normalize_data_collection_inputs(raw_args)
+    return validate_output(MutationResultModel, service(**normalized))
 
 
 def register(mcp: FastMCP) -> None:
     """Register comfort tools."""
 
-    @mcp.tool(
+    register_flat_tool(
+        mcp,
         name="LB_Calculate_Comfort",
+        annotations=LOCAL_WRITE,
         description=(
             "Compute thermal comfort indices (pmv, adaptive, utci, pet, solarcal, indoor/outdoor solar MRT, "
             "passive_strategy, prevailing_temperature, clo_schiavon, local_discomfort, heat_stress) from "
             "DataCollection targets or EPW shortcuts. Returns summary_view with method/assumptions/applicable_scope."
         ),
+        args_model=ComfortCalculationArgs,
+        handler=_run_calculate_comfort,
         tags={
             "ladybug",
             "comfort",
@@ -48,588 +68,30 @@ def register(mcp: FastMCP) -> None:
         },
         timeout=60,
     )
-    def calculate_comfort(
-        garden_root: Annotated[
-            str,
-            Field(description="Garden root directory."),
-        ],
-        model: Annotated[
-            ComfortModelName,
-            Field(description="Thermal comfort model."),
-        ],
-        weather_target: Annotated[
-            Any,
-            Field(description="EPW weather target shortcut."),
-        ] = None,
-        epw_path: Annotated[
-            Any,
-            Field(description="EPW path shortcut."),
-        ] = None,
-        include_wind: Annotated[
-            bool,
-            Field(description="Include EPW wind speed."),
-        ] = True,
-        include_sun: Annotated[
-            bool,
-            Field(description="Include SolarCal MRT."),
-        ] = True,
-        location: Annotated[
-            Any,
-            Field(description="Location dict (SolarCal)."),
-        ] = None,
-        solarcal_type: Annotated[
-            str,
-            Field(description="outdoor, indoor, horizontal, horizontal_ref."),
-        ] = "outdoor",
-        direct_normal_solar_target: Annotated[
-            Any,
-            Field(description="Direct normal solar target (W/m2)."),
-        ] = None,
-        diffuse_horizontal_solar_target: Annotated[
-            Any,
-            Field(description="Diffuse horizontal solar target (W/m2)."),
-        ] = None,
-        direct_horizontal_solar_target: Annotated[
-            Any,
-            Field(description="Direct horizontal solar target (W/m2)."),
-        ] = None,
-        reflected_horizontal_solar_target: Annotated[
-            Any,
-            Field(description="Reflected horizontal solar target (W/m2)."),
-        ] = None,
-        horizontal_infrared_target: Annotated[
-            Any,
-            Field(description="Horizontal IR target (W/m2)."),
-        ] = None,
-        surface_temperatures: Annotated[
-            Any,
-            Field(description="Surface temp C (target/list/float)."),
-        ] = None,
-        longwave_mrt: Annotated[
-            Any,
-            Field(description="Longwave MRT C (target/list/float)."),
-        ] = None,
-        fraction_body_exposed: Annotated[
-            Any,
-            Field(description="Exposed fraction 0-1 (target/list/float)."),
-        ] = None,
-        sky_exposure: Annotated[
-            Any,
-            Field(description="Sky view 0-1 (target/list/float)."),
-        ] = None,
-        floor_reflectance: Annotated[
-            Any,
-            Field(description="Floor reflectance 0-1 (target/list/float)."),
-        ] = None,
-        window_transmittance: Annotated[
-            Any,
-            Field(description="Window transmittance 0-1 (target/list/float)."),
-        ] = None,
-        avg_month: Annotated[
-            bool,
-            Field(description="Monthly running-mean flag."),
-        ] = True,
-        outdoor_temperature: Annotated[
-            Any,
-            Field(description="Outdoor temp C (target/list/float)."),
-        ] = None,
-        max_clo: Annotated[
-            float,
-            Field(description="Max clo (clo_schiavon)."),
-        ] = 1.0,
-        max_clo_temp: Annotated[
-            float,
-            Field(description="Temp C at max_clo."),
-        ] = -5.0,
-        min_clo: Annotated[
-            float,
-            Field(description="Min clo (clo_schiavon)."),
-        ] = 0.46,
-        min_clo_temp: Annotated[
-            float,
-            Field(description="Temp C at min_clo."),
-        ] = 26.0,
-        local_discomfort_type: Annotated[
-            str,
-            Field(description="radiant_asymmetry_ppd or ankle_draft_ppd."),
-        ] = "radiant_asymmetry_ppd",
-        radiant_temperature_difference: Annotated[
-            Any,
-            Field(description="Asymmetry temp diff C (target/list/float)."),
-        ] = None,
-        asymmetry_type: Annotated[
-            Any,
-            Field(description="0/warm_ceiling..3/warm_wall."),
-        ] = 0,
-        predicted_mean_vote: Annotated[
-            Any,
-            Field(description="PMV (target/list/float)."),
-        ] = None,
-        air_speed_at_ankle: Annotated[
-            Any,
-            Field(description="Ankle air speed m/s (target/list/float)."),
-        ] = None,
-        heat_stress_index: Annotated[
-            str,
-            Field(description="wbgt, hi, humidex, wc, wc_temp, wc_index, at, di."),
-        ] = "wbgt",
-        dew_point_temperature_target: Annotated[
-            Any,
-            Field(description="Dew-point C target (humidex)."),
-        ] = None,
-        output_metrics: Annotated[
-            Any,
-            Field(description="Extra output metrics list (e.g. ['pmv','ppd','set'])."),
-        ] = None,
-        air_temperature_target: Annotated[
-            Any,
-            Field(description="Air temp C target (optional w/ EPW shortcut)."),
-        ] = None,
-        relative_humidity_target: Annotated[
-            Any,
-            Field(description="Relative humidity % target."),
-        ] = None,
-        mean_radiant_temperature_target: Annotated[
-            Any,
-            Field(description="Mean radiant temp C target (def air temp)."),
-        ] = None,
-        wind_speed_target: Annotated[
-            Any,
-            Field(description="Wind speed m/s target (def 0.5)."),
-        ] = None,
-        outdoor_temperature_target: Annotated[
-            Any,
-            Field(description="Outdoor temp C target (adaptive/night_flush)."),
-        ] = None,
-        operative_temperature_target: Annotated[
-            Any,
-            Field(description="Operative temp C target (adaptive)."),
-        ] = None,
-        air_speed_target: Annotated[
-            Any,
-            Field(description="Indoor air speed m/s target."),
-        ] = None,
-        air_speed: Annotated[
-            Any,
-            Field(description="Air speed m/s (target/list/float; def 0.1)."),
-        ] = None,
-        met_rate: Annotated[
-            Any,
-            Field(description="Metabolic rate met (target/list/float; def 1.1)."),
-        ] = None,
-        clo_value: Annotated[
-            Any,
-            Field(description="Clothing clo (target/list/float; def 0.7)."),
-        ] = None,
-        external_work: Annotated[
-            Any,
-            Field(description="External work met (target/list/float; def 0)."),
-        ] = None,
-        barometric_pressure: Annotated[
-            Any,
-            Field(description="Pressure Pa (target/float; def 101325)."),
-        ] = None,
-        strategies: Annotated[
-            Any,
-            Field(description="Passive strategies list (evaporative_cooling, night_flush, fan_use, internal_heat, passive_solar)."),
-        ] = None,
-        passive_strategy_parameters: Annotated[
-            Any,
-            Field(description="PassiveStrategyParameters dict."),
-        ] = None,
-        incident_irradiance_target: Annotated[
-            Any,
-            Field(description="Incident irradiance target (passive_solar)."),
-        ] = None,
-        merge_polygons: Annotated[
-            bool,
-            Field(description="Merge PMV polygons (passive_strategy)."),
-        ] = True,
-        solar_altitude: Annotated[
-            Any,
-            Field(description="Solar altitude deg (-90..90, scalar SolarCal)."),
-        ] = None,
-        direct_normal_solar: Annotated[
-            Any,
-            Field(description="Direct normal solar W/m2 (scalar SolarCal)."),
-        ] = None,
-        diffuse_horizontal_solar: Annotated[
-            Any,
-            Field(description="Diffuse horiz solar W/m2 (scalar SolarCal)."),
-        ] = None,
-        horizontal_infrared: Annotated[
-            Any,
-            Field(description="Horiz IR W/m2 (scalar outdoor SolarCal)."),
-        ] = None,
-        human_position: Annotated[
-            Any,
-            Field(description="Occupant Point3D ([x,y,z]/dict) for ray-tracing."),
-        ] = None,
-        human_height: Annotated[
-            float,
-            Field(description="Standing height m (def 1.8)."),
-        ] = 1.8,
-        human_point_count: Annotated[
-            int,
-            Field(description="Sample count along human_height (def 1)."),
-        ] = 1,
-        context_geometry: Annotated[
-            Any,
-            Field(description="Context Face3D/Mesh3D dicts."),
-        ] = None,
-        model_target: Annotated[
-            Any,
-            Field(description="Honeybee Model shading target."),
-        ] = None,
-        north_angle: Annotated[
-            float,
-            Field(description="North angle deg (CCW)."),
-        ] = 0.0,
-        sun_up_hours_path: Annotated[
-            Any,
-            Field(description="Sun-up-hours.txt path (map SolarCal)."),
-        ] = None,
-        indirect_ill_path: Annotated[
-            Any,
-            Field(description="indirect.ill or total.ill path (map SolarCal)."),
-        ] = None,
-        direct_ill_path: Annotated[
-            Any,
-            Field(description="direct.ill path (map SolarCal)."),
-        ] = None,
-        reflected_ill_path: Annotated[
-            Any,
-            Field(description="reflected.ill path (map SolarCal)."),
-        ] = None,
-        indirect_is_total: Annotated[
-            bool,
-            Field(description="indirect_ill_path contains total irradiance."),
-        ] = False,
-        comfort_parameter: Annotated[
-            Any,
-            Field(description="ComfortParameter dict."),
-        ] = None,
-        identifier: Annotated[
-            Any,
-            Field(description="Result identifier."),
-        ] = None,
-        return_data_collection: Annotated[
-            bool,
-            Field(description="Return full DataCollection JSON."),
-        ] = False,
-    ) -> MutationResultModel:
-        """Calculate and persist PMV, Adaptive, UTCI, PET, SolarCal, PassiveStrategy, and thermal comfort indices."""
-        from garden.comfort import calculate_comfort as service
 
-        normalized = normalize_comfort_inputs(
-            {
-                "garden_root": garden_root,
-                "model": model,
-                "weather_target": weather_target,
-                "epw_path": epw_path,
-                "include_wind": include_wind,
-                "include_sun": include_sun,
-                "location": location,
-                "solarcal_type": solarcal_type,
-                "direct_normal_solar_target": direct_normal_solar_target,
-                "diffuse_horizontal_solar_target": diffuse_horizontal_solar_target,
-                "direct_horizontal_solar_target": direct_horizontal_solar_target,
-                "reflected_horizontal_solar_target": reflected_horizontal_solar_target,
-                "horizontal_infrared_target": horizontal_infrared_target,
-                "surface_temperatures": surface_temperatures,
-                "longwave_mrt": longwave_mrt,
-                "fraction_body_exposed": fraction_body_exposed,
-                "sky_exposure": sky_exposure,
-                "floor_reflectance": floor_reflectance,
-                "window_transmittance": window_transmittance,
-                "avg_month": avg_month,
-                "outdoor_temperature": outdoor_temperature,
-                "max_clo": max_clo,
-                "max_clo_temp": max_clo_temp,
-                "min_clo": min_clo,
-                "min_clo_temp": min_clo_temp,
-                "local_discomfort_type": local_discomfort_type,
-                "radiant_temperature_difference": radiant_temperature_difference,
-                "asymmetry_type": asymmetry_type,
-                "predicted_mean_vote": predicted_mean_vote,
-                "air_speed_at_ankle": air_speed_at_ankle,
-                "heat_stress_index": heat_stress_index,
-                "dew_point_temperature_target": dew_point_temperature_target,
-                "output_metrics": output_metrics,
-                "air_temperature_target": air_temperature_target,
-                "relative_humidity_target": relative_humidity_target,
-                "mean_radiant_temperature_target": mean_radiant_temperature_target,
-                "wind_speed_target": wind_speed_target,
-                "outdoor_temperature_target": outdoor_temperature_target,
-                "operative_temperature_target": operative_temperature_target,
-                "air_speed_target": air_speed_target,
-                "air_speed": air_speed,
-                "met_rate": met_rate,
-                "clo_value": clo_value,
-                "external_work": external_work,
-                "barometric_pressure": barometric_pressure,
-                "strategies": strategies,
-                "passive_strategy_parameters": passive_strategy_parameters,
-                "incident_irradiance_target": incident_irradiance_target,
-                "merge_polygons": merge_polygons,
-                "solar_altitude": solar_altitude,
-                "direct_normal_solar": direct_normal_solar,
-                "diffuse_horizontal_solar": diffuse_horizontal_solar,
-                "horizontal_infrared": horizontal_infrared,
-                "human_position": human_position,
-                "human_height": human_height,
-                "human_point_count": human_point_count,
-                "context_geometry": context_geometry,
-                "model_target": model_target,
-                "north_angle": north_angle,
-                "sun_up_hours_path": sun_up_hours_path,
-                "indirect_ill_path": indirect_ill_path,
-                "direct_ill_path": direct_ill_path,
-                "reflected_ill_path": reflected_ill_path,
-                "indirect_is_total": indirect_is_total,
-                "comfort_parameter": comfort_parameter,
-                "identifier": identifier,
-                "return_data_collection": return_data_collection,
-            }
-        )
-        return validate_output(MutationResultModel, service(**normalized))
-
-    @mcp.tool(
+    register_flat_tool(
+        mcp,
         name="LB_Analyze_Data_Collection",
+        annotations=LOCAL_WRITE,
         description=(
             "Import, create, inspect, filter, aggregate, or run math/degree_days on Garden DataCollections "
             "(action='degree_days' or operation='degree_days' under aggregate/math)."
         ),
+        args_model=DataCollectionAnalysisArgs,
+        handler=_run_analyze_data_collection,
         tags={"ladybug", "comfort", "data-collection", "degree-days"},
+        timeout=60,
     )
-    def analyze_data_collection(
-        garden_root: Annotated[
-            str,
-            Field(description="Garden root directory."),
-        ],
-        action: Annotated[
-            DataCollectionAction,
-            Field(description="Operation category."),
-        ],
-        data_collection: Annotated[
-            Any,
-            Field(description="Inline DataCollection dict."),
-        ] = None,
-        data_collection_target: Annotated[
-            Any,
-            Field(description="DataCollection target dict."),
-        ] = None,
-        data_collections: Annotated[
-            Any,
-            Field(description="List of DataCollection dicts."),
-        ] = None,
-        data_collection_targets: Annotated[
-            Any,
-            Field(description="List of DataCollection targets."),
-        ] = None,
-        source_path: Annotated[
-            Any,
-            Field(description="Import path."),
-        ] = None,
-        values: Annotated[
-            Any,
-            Field(description="Values list."),
-        ] = None,
-        collection_type: Annotated[
-            str,
-            Field(description="HourlyContinuous, Daily, Monthly, MonthlyPerHour, etc."),
-        ] = "HourlyContinuous",
-        header: Annotated[
-            Any,
-            Field(description="Header dict."),
-        ] = None,
-        data_type: Annotated[
-            Any,
-            Field(description="DataType name."),
-        ] = None,
-        unit: Annotated[
-            Any,
-            Field(description="Unit string."),
-        ] = None,
-        analysis_period: Annotated[
-            Any,
-            Field(description="AnalysisPeriod."),
-        ] = None,
-        metadata: Annotated[
-            Any,
-            Field(description="Metadata dict."),
-        ] = None,
-        datetimes: Annotated[
-            Any,
-            Field(description="DateTime list."),
-        ] = None,
-        percentiles: Annotated[
-            Any,
-            Field(description="Percentiles 0-100."),
-        ] = None,
-        histogram_bins: Annotated[
-            int,
-            Field(description="Histogram bins."),
-        ] = 10,
-        include_values: Annotated[
-            bool,
-            Field(description="Include values."),
-        ] = False,
-        max_values: Annotated[
-            int,
-            Field(description="Max samples."),
-        ] = 24,
-        filter_type: Annotated[
-            Any,
-            Field(description="analysis_period, hoys, range, conditional_statement, pattern."),
-        ] = None,
-        hoys: Annotated[
-            Any,
-            Field(description="HOYs list."),
-        ] = None,
-        greater_than: Annotated[
-            Any,
-            Field(description="Lower bound."),
-        ] = None,
-        less_than: Annotated[
-            Any,
-            Field(description="Upper bound."),
-        ] = None,
-        conditional_statement: Annotated[
-            Any,
-            Field(description="Condition expr."),
-        ] = None,
-        pattern: Annotated[
-            Any,
-            Field(description="Bool/0-1 mask."),
-        ] = None,
-        operation: Annotated[
-            Any,
-            Field(description="Operation (incl. degree_days)."),
-        ] = None,
-        aggregation_method: Annotated[
-            str,
-            Field(description="average, avg, total, percentile."),
-        ] = "average",
-        percentile_value: Annotated[
-            float,
-            Field(description="Percentile 0-100."),
-        ] = 50.0,
-        timestep: Annotated[
-            int,
-            Field(description="Timestep/hr."),
-        ] = 1,
-        cumulative: Annotated[
-            Any,
-            Field(description="Cumulative bool."),
-        ] = None,
-        area: Annotated[
-            Any,
-            Field(description="Area divisor >0."),
-        ] = None,
-        area_unit: Annotated[
-            str,
-            Field(description="m2 or ft2."),
-        ] = "m2",
-        target_unit: Annotated[
-            Any,
-            Field(description="Target unit."),
-        ] = None,
-        scalar: Annotated[
-            Any,
-            Field(description="Scalar operand."),
-        ] = None,
-        other_data_collection: Annotated[
-            Any,
-            Field(description="Second DataCollection."),
-        ] = None,
-        other_data_collection_target: Annotated[
-            Any,
-            Field(description="Second target."),
-        ] = None,
-        base_temperature: Annotated[
-            Any,
-            Field(description="Single balance C."),
-        ] = None,
-        heating_base_temperature: Annotated[
-            float,
-            Field(description="Heating balance C."),
-        ] = 18.0,
-        cooling_base_temperature: Annotated[
-            float,
-            Field(description="Cooling balance C."),
-        ] = 23.0,
-        degree_day_type: Annotated[
-            str,
-            Field(description="heating, cooling, both."),
-        ] = "both",
-        identifier: Annotated[
-            Any,
-            Field(description="Identifier prefix."),
-        ] = None,
-        return_data_collection: Annotated[
-            bool,
-            Field(description="Return DataCollection."),
-        ] = False,
-    ) -> MutationResultModel:
-        """Run DataCollection import, creation, inspection, filtering, aggregation, math, or degree_days."""
-        from garden.data_collection import analyze_data_collection as service
-
-        normalized = normalize_data_collection_inputs(
-            {
-                "garden_root": garden_root,
-                "action": action,
-                "data_collection": data_collection,
-                "data_collection_target": data_collection_target,
-                "data_collections": data_collections,
-                "data_collection_targets": data_collection_targets,
-                "source_path": source_path,
-                "values": values,
-                "collection_type": collection_type,
-                "header": header,
-                "data_type": data_type,
-                "unit": unit,
-                "analysis_period": analysis_period,
-                "metadata": metadata,
-                "datetimes": datetimes,
-                "percentiles": percentiles,
-                "histogram_bins": histogram_bins,
-                "include_values": include_values,
-                "max_values": max_values,
-                "filter_type": filter_type,
-                "hoys": hoys,
-                "greater_than": greater_than,
-                "less_than": less_than,
-                "conditional_statement": conditional_statement,
-                "pattern": pattern,
-                "operation": operation,
-                "aggregation_method": aggregation_method,
-                "percentile_value": percentile_value,
-                "timestep": timestep,
-                "cumulative": cumulative,
-                "area": area,
-                "area_unit": area_unit,
-                "target_unit": target_unit,
-                "scalar": scalar,
-                "other_data_collection": other_data_collection,
-                "other_data_collection_target": other_data_collection_target,
-                "base_temperature": base_temperature,
-                "heating_base_temperature": heating_base_temperature,
-                "cooling_base_temperature": cooling_base_temperature,
-                "degree_day_type": degree_day_type,
-                "identifier": identifier,
-                "return_data_collection": return_data_collection,
-            }
-        )
-        return validate_output(MutationResultModel, service(**normalized))
 
     @mcp.tool(
         name="LB_Climate_Calc",
+        annotations=LOCAL_WRITE,
         description=(
             "Pure-Python Ladybug weather, sunpath, psychrometrics, sky radiation estimation, "
             "wind profile, and magnetic declination calculations."
         ),
         tags={"ladybug", "comfort", "weather", "climate", "psychrometrics", "sunpath", "wind"},
+        timeout=60,
     )
     def climate_calc(
         garden_root: Annotated[
@@ -645,13 +107,15 @@ def register(mcp: FastMCP) -> None:
                 "sunpath",
                 "psychrometrics",
                 "skymodel",
+                "directional_irradiance",
                 "wind_profile",
                 "magnetic_north",
             ],
             Field(
                 description=(
                     "Climate calculation action: 'inspect_weather', 'translate_weather', 'write_epw', "
-                    "'write_ddy', 'sunpath', 'psychrometrics', 'skymodel', 'wind_profile', or 'magnetic_north'."
+                    "'write_ddy', 'sunpath', 'psychrometrics', 'skymodel', 'directional_irradiance', "
+                    "'wind_profile', or 'magnetic_north'."
                 )
             ),
         ],
@@ -671,6 +135,26 @@ def register(mcp: FastMCP) -> None:
             str | None,
             Field(description="Path to DDY design day file."),
         ] = None,
+        wea_path: Annotated[
+            str | None,
+            Field(description="Optional path to WEA weather file for directional_irradiance."),
+        ] = None,
+        altitude: Annotated[
+            float,
+            Field(ge=-90.0, le=90.0, description="Surface normal altitude angle in degrees (-90..90; 90=horizontal, 0=vertical) for directional_irradiance."),
+        ] = 90.0,
+        azimuth: Annotated[
+            float,
+            Field(ge=0.0, le=360.0, description="Surface normal azimuth angle in degrees clockwise from north (0..360; 180=south) for directional_irradiance."),
+        ] = 180.0,
+        ground_reflectance: Annotated[
+            float,
+            Field(ge=0.0, le=1.0, description="Ground reflectance (albedo, 0..1) for directional_irradiance."),
+        ] = 0.2,
+        isotropic: Annotated[
+            bool,
+            Field(description="Use isotropic sky diffuse model (true) or Perez anisotropic model (false) for directional_irradiance."),
+        ] = True,
         location: Annotated[
             dict[str, Any] | None,
             Field(description="Ladybug Location dictionary."),
@@ -891,6 +375,11 @@ def register(mcp: FastMCP) -> None:
             epw_path=epw_path,
             stat_path=stat_path,
             ddy_path=ddy_path,
+            wea_path=wea_path,
+            altitude=altitude,
+            azimuth=azimuth,
+            ground_reflectance=ground_reflectance,
+            isotropic=isotropic,
             location=location,
             translation_type=translation_type,
             percentile=percentile,

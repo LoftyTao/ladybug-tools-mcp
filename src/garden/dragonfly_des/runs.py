@@ -22,7 +22,12 @@ from dragonfly_energy.run import run_urbanopt as sdk_run_urbanopt
 from dragonfly_energy.run import set_building_district_loads as sdk_set_building_district_loads
 from honeybee.config import folders as hb_folders
 
-from garden.background import submit_worker_process
+from garden.background import (
+    _json_safe,
+    _record_worker_pid,
+    _worker_environment,
+    submit_worker_process,
+)
 from garden.dragonfly_core.model_io import (
     load_dragonfly_model,
     resolve_model_target,
@@ -58,7 +63,7 @@ from garden.urbanopt_cli import (
     preflight_urbanopt_runtime,
     run_urbanopt_energy_with_cli_bundle,
 )
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 
 from .export import (
     DES_FEATURE_GEOJSON_ARTIFACT_TYPE,
@@ -85,7 +90,6 @@ _DES_RUNS = RunManager(
     allowed_recipes=DES_RUN_RECIPES,
     per_recipe_index=True,
     run_id_prefix="des",
-    use_uuid_fallback=True,
     slug_lookup=True,
     domain_message="run_target must reference domain 'dragonfly_des'.",
     missing_message="Pass run_target or run_id.",
@@ -111,44 +115,9 @@ _DES_RUNS = RunManager(
         "error",
     ),
     ledger=RunLedger(
-        lock="file",
-        atomic=True,
-        recover_trailing_json=True,
         empty_is_empty=True,
     ),
 )
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, dict):
-        return {str(key): _json_safe(val) for key, val in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _worker_environment(garden_root: Path, run_dir: Path) -> dict[str, str]:
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    temp_dir = (garden_root / "tmp" / run_dir.name).resolve()
-    temp_dir.relative_to(garden_root)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    env["TEMP"] = str(temp_dir)
-    env["TMP"] = str(temp_dir)
-    return env
-
-
-def _record_worker_pid(garden_root: Path, recipe: str, run_id: str, proc: Any) -> None:
-    worker_pid = getattr(proc, "pid", None)
-    if worker_pid is None:
-        return
-    current = _DES_RUNS.get(garden_root, run_id, recipe=recipe)
-    if current is not None and current.get("worker_pid") is None:
-        current["worker_pid"] = worker_pid
-        _DES_RUNS.upsert(garden_root, current, recipe=recipe)
 
 
 def _wait_for_des_run(
@@ -346,7 +315,7 @@ def start_urbanopt_simulation(
                 cwd=garden_root_path,
                 environment=_worker_environment(garden_root_path, run_dir),
             )
-            _record_worker_pid(garden_root_path, "urbanopt", normalized_run_id, proc)
+            _record_worker_pid(_DES_RUNS, garden_root_path, normalized_run_id, proc, recipe="urbanopt")
         except Exception as exc:
             record.update(_DES_RUNS.failure_fields(str(exc), traceback.format_exc()))
             _DES_RUNS.upsert(garden_root_path, record, recipe="urbanopt")
@@ -358,57 +327,6 @@ def start_urbanopt_simulation(
         message=f"URBANopt run {latest['runtime_status']}: {normalized_run_id}",
     )
     return _wait_for_des_run(garden_root, "urbanopt", result, wait_seconds, poll_interval)
-
-
-def poll_urbanopt_simulation(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """Read one URBANopt run ledger record."""
-    return _poll_run(garden_root=garden_root, recipe="urbanopt", run_target=run_target, run_id=run_id)
-
-
-def list_urbanopt_run_outputs(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """List output files for one URBANopt run ledger record."""
-    garden_root_path = require_garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_id = _DES_RUNS.resolve_run_id(run_target, run_id, recipe="urbanopt")
-    record = _DES_RUNS.get(garden_root_path, resolved_id, recipe="urbanopt")
-    if record is None:
-        raise ValueError(f"Dragonfly DES urbanopt run not found: {resolved_id}")
-    record = _stabilize_running_record(garden_root_path, "urbanopt", record)
-    outputs = list(record.get("outputs") or [])
-    if not outputs and isinstance(record.get("run_folder"), str):
-        outputs = discover_urbanopt_outputs(
-            garden_root_path, garden_root_path / record["run_folder"], include_kind=False
-        )
-    return {
-        "matches": outputs,
-        "outputs": outputs,
-        "runtime_status": record.get("runtime_status"),
-        "run_target": record.get("target"),
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "run_id": resolved_id,
-            "recipe": "urbanopt",
-            "status": record.get("runtime_status"),
-            "runtime_status": record.get("runtime_status"),
-            "run": _DES_RUNS.public_run(record),
-            "count": len(outputs),
-        },
-        "report": make_report(
-            status="warning" if record.get("runtime_status") in {"blocked", "failed"} else "ok",
-            message=f"Found {len(outputs)} output(s) for Dragonfly DES urbanopt run {resolved_id}.",
-            warnings=[record["error"]] if record.get("error") else [],
-        ),
-    }
 
 
 def assign_building_loads(
@@ -789,7 +707,7 @@ def start_sys_param(
                 cwd=garden_root_path,
                 environment=_worker_environment(garden_root_path, run_dir),
             )
-            _record_worker_pid(garden_root_path, "sys_param", normalized_run_id, proc)
+            _record_worker_pid(_DES_RUNS, garden_root_path, normalized_run_id, proc, recipe="sys_param")
         except Exception as exc:
             record.update(_DES_RUNS.failure_fields(str(exc), traceback.format_exc()))
             _DES_RUNS.upsert(garden_root_path, record, recipe="sys_param")
@@ -801,16 +719,6 @@ def start_sys_param(
         message=f"DES system-parameter run {latest['runtime_status']}: {normalized_run_id}",
     )
     return _wait_for_des_run(garden_root, "sys_param", result, wait_seconds, poll_interval)
-
-
-def poll_sys_param(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """Read one DES system-parameter run ledger record."""
-    return _poll_run(garden_root=garden_root, recipe="sys_param", run_target=run_target, run_id=run_id)
 
 
 def write_modelica_project(
@@ -995,7 +903,7 @@ def start_modelica_simulation(
                 cwd=garden_root_path,
                 environment=_worker_environment(garden_root_path, run_dir),
             )
-            _record_worker_pid(garden_root_path, "modelica", normalized_run_id, proc)
+            _record_worker_pid(_DES_RUNS, garden_root_path, normalized_run_id, proc, recipe="modelica")
         except Exception as exc:
             record.update(_DES_RUNS.failure_fields(str(exc), traceback.format_exc()))
             _DES_RUNS.upsert(garden_root_path, record, recipe="modelica")
@@ -1009,16 +917,6 @@ def start_modelica_simulation(
     return _wait_for_des_run(garden_root, "modelica", result, wait_seconds, poll_interval)
 
 
-def poll_modelica_simulation(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """Read one candidate Modelica run ledger record without numeric result parsing."""
-    return _poll_run(garden_root=garden_root, recipe="modelica", run_target=run_target, run_id=run_id)
-
-
 def _poll_run(
     *,
     garden_root: str,
@@ -1028,10 +926,9 @@ def _poll_run(
 ) -> dict[str, Any]:
     garden_root_path = require_garden_root(garden_root)
     manifest = GardenManifest.read(garden_root_path)
-    resolved_id = _DES_RUNS.resolve_run_id(run_target, run_id, recipe=recipe)
-    record = _DES_RUNS.get(garden_root_path, resolved_id, recipe=recipe)
-    if record is None:
-        raise ValueError(f"Dragonfly DES {recipe} run not found: {resolved_id}")
+    resolved_id, record = _DES_RUNS.resolve_record(
+        garden_root_path, run_target, run_id, recipe=recipe, garden_id=manifest.garden_id
+    )
     record = _stabilize_running_record(garden_root_path, recipe, record)
     return _result_from_record(
         garden_root=garden_root_path,

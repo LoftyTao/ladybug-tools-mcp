@@ -25,7 +25,7 @@ from garden.dragonfly_core.model_io import (
 )
 from garden.manifest import GardenManifest, utc_now_iso
 from garden.paths import slugify_name, to_posix_relative
-from ladybug_tools_mcp.contracts import (
+from garden.contracts import (
     make_artifact_receipt,
     make_persistence_receipt,
     make_report,
@@ -46,19 +46,6 @@ def _resolve_garden_file(garden_root: Path, file_path: str) -> Path:
     if not resolved.is_file():
         raise ValueError(f"Dragonfly model file was not found: {file_path}")
     return resolved
-
-
-def _validate_model_target_path(garden_root: Path, model_target: dict[str, Any]) -> None:
-    path_value = model_target.get("path")
-    if not isinstance(path_value, str) or not path_value:
-        raise ValueError("Dragonfly model target requires a Garden-relative path.")
-    resolved = (garden_root / path_value).resolve()
-    try:
-        resolved.relative_to(garden_root)
-    except ValueError as exc:
-        raise ValueError(
-            "Dragonfly model target path must be a Garden-relative path."
-        ) from exc
 
 
 _IMPORT_FILE_TYPES = {"dfjson", "geojson", "dfpkl", "pomf", "osm", "idf", "gbxml"}
@@ -168,6 +155,7 @@ def import_dragonfly_model_file(
     source_path = _resolve_garden_file(garden_root_path, file_path)
     normalized_type = _normalize_file_type(file_type, allowed=_IMPORT_FILE_TYPES)
 
+    geo_location = None
     if normalized_type == "dfjson":
         model = Model.from_dfjson(str(source_path), cleanup_irrational=False)
     elif normalized_type == "dfpkl":
@@ -184,9 +172,16 @@ def import_dragonfly_model_file(
         hb_model = model_from_gbxml_file(str(source_path))
         model = Model.from_honeybee(hb_model, conversion_method=conversion_method)
     else:
-        model = Model.from_geojson(
+        # The installed SDK reverses project latitude/longitude when inferring
+        # its origin. Pass named coordinates and let it infer bounds otherwise.
+        if location is None:
+            with source_path.open(encoding="utf-8-sig") as source:
+                project = json.load(source).get("project")
+            if isinstance(project, dict) and {"latitude", "longitude"} <= project.keys():
+                location = project
+        model, geo_location = Model.from_geojson(
             str(source_path),
-            location=_location_from_value(location),
+            location=_location_from_value(location) if location is not None else None,
             point=_point_from_value(point),
             all_polygons_to_buildings=all_polygons_to_buildings,
             existing_to_context=existing_to_context,
@@ -234,6 +229,8 @@ def import_dragonfly_model_file(
             message=f"Imported Dragonfly {normalized_type} model.",
         ),
     }
+    if geo_location is not None:
+        result["summary_view"]["location"] = geo_location.to_dict()
     if include_body:
         result["model_body"] = model.to_dict()
     return result
@@ -253,7 +250,6 @@ def export_dragonfly_model_file(
     """Export a Garden Dragonfly model as a Garden file or folder artifact."""
     garden_root_path = _garden_root(garden_root)
     manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
-    _validate_model_target_path(garden_root_path, resolved_model_target)
     model = load_dragonfly_model(garden_root_path, resolved_model_target)
     normalized_type = _normalize_file_type(file_type, allowed=_EXPORT_FILE_TYPES)
     if normalized_type == "geojson" and (location is None or point is None):

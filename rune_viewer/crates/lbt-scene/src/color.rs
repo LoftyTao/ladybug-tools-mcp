@@ -3,7 +3,7 @@
 //! References:
 //! - `honeybee_display/model.py` (`TYPE_COLORS`, `BC_COLORS`, type & BC classification rules)
 //! - `honeybee/face.py`, `aperture.py`, `door.py`, `shade.py`, `shademesh.py`
-//! - `ladybug/color.py` (`Colorset.original`, `Colorset.nuanced`, `ColorRange`)
+//! - `ladybug/color.py` (`Colorset.original`, `ColorRange`)
 //! - `ladybug/legend.py` (`Legend`, `LegendParameters`)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -66,21 +66,6 @@ pub const LADYBUG_ORIGINAL: [[u8; 3]; 10] = [
     [234, 123, 0],
     [234, 74, 0],
     [234, 38, 0],
-];
-
-/// Official Ladybug `Colorset.nuanced()` (`ladybug/color.py`, index 1, 11 stops).
-pub const LADYBUG_NUANCED: [[u8; 3]; 11] = [
-    [49, 54, 149],
-    [69, 117, 180],
-    [116, 173, 209],
-    [171, 217, 233],
-    [224, 243, 248],
-    [255, 255, 191],
-    [254, 224, 144],
-    [253, 174, 97],
-    [244, 109, 67],
-    [215, 48, 39],
-    [165, 0, 38],
 ];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -507,7 +492,7 @@ pub fn color_for_object(record: &ObjectRecord, color_by: ColorBy) -> [f32; 4] {
 }
 
 /// Compute the scene-consistent sRGB RGBA color for `record` under `color_by`, guaranteed to match
-/// both [`resolve_scene_colors`] and [`build_legend`] across all 8 `ColorBy` modes.
+/// both [`resolve_scene_colors`] and [`build_legend`] across all 7 `ColorBy` modes.
 pub fn color_for_object_in_scene(
     scene: &SceneData,
     record: &ObjectRecord,
@@ -617,9 +602,6 @@ pub fn build_legend(scene: &SceneData, color_by: ColorBy) -> LegendData {
                 title: "Face Type".to_owned(),
                 is_continuous: false,
                 entries,
-                min_val: None,
-                max_val: None,
-                unit: None,
             }
         }
         ColorBy::BoundaryCondition => {
@@ -646,9 +628,6 @@ pub fn build_legend(scene: &SceneData, color_by: ColorBy) -> LegendData {
                 title: "Boundary Condition".to_owned(),
                 is_continuous: false,
                 entries,
-                min_val: None,
-                max_val: None,
-                unit: None,
             }
         }
         ColorBy::Story
@@ -712,9 +691,6 @@ pub fn build_legend(scene: &SceneData, color_by: ColorBy) -> LegendData {
                 title: title.to_owned(),
                 is_continuous: false,
                 entries,
-                min_val: None,
-                max_val: None,
-                unit: None,
             }
         }
     }

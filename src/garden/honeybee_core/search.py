@@ -9,14 +9,15 @@ from typing import Any
 from honeybee.boundarycondition import Outdoors
 from honeybee.facetype import Wall
 
-from ladybug_tools_mcp.contracts import make_report
-from garden.honeybee_core.locate import iter_honeybee_objects
+from garden.contracts import make_report
+from garden.honeybee_core.locate import iter_model_objects
 from garden.honeybee_core.model_io import (
     load_honeybee_model,
     resolve_model_target,
 )
 from garden.honeybee_core.targets import (
     is_honeybee_object_target,
+    make_honeybee_object_target,
     normalize_honeybee_object_target,
 )
 
@@ -311,25 +312,51 @@ def search_honeybee_model_objects(
     if min_area is not None and max_area is not None and min_area > max_area:
         raise ValueError("min_area must be less than or equal to max_area.")
 
+    effective_model_target = model_target
+    scope_target: dict[str, Any] | None = None
     if is_honeybee_object_target(model_target):
-        if children_scope is None:
-            children_scope = model_target
-        model_target = None
+        normalized_from_model = normalize_honeybee_object_target(model_target)
+        if children_scope is not None:
+            normalized_scope = normalize_honeybee_object_target(children_scope)
+            if normalized_scope != normalized_from_model:
+                raise ValueError(
+                    "Conflicting Honeybee object targets passed in model_target and children_scope."
+                )
+        children_scope = normalized_from_model
+        scope_target = normalized_from_model
+        effective_model_target = None
+    elif children_scope is not None:
+        scope_target = normalize_honeybee_object_target(children_scope)
+        children_scope = scope_target
+
     identifier_filter = identifier
     garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
+    manifest, model_target = resolve_model_target(
+        garden_root,
+        effective_model_target,
+        object_targets=[scope_target] if scope_target is not None else (),
+        target_labels=["children_scope"] if scope_target is not None else None,
+    )
     model = load_honeybee_model(garden_root, model_target)
     rooms_by_id = {room.identifier: room for room in model.rooms}
     query_tokens = _query_tokens(query)
     matches: list[dict[str, Any]] = []
-    for obj, target in iter_honeybee_objects(
-        model,
-        garden_id=manifest.garden_id,
-        model_identifier=str(model_target["model_identifier"]),
-    ):
-        obj_type = target["object_type"]
+    model_identifier = str(model_target["model_identifier"])
+    object_stream = (
+        (("room", room, None) for room in model.rooms)
+        if object_type == "room"
+        else iter_model_objects(model)
+    )
+    for obj_type, obj, parent in object_stream:
         if object_type != "all" and obj_type != object_type:
             continue
+        target = make_honeybee_object_target(
+            garden_id=manifest.garden_id,
+            model_identifier=model_identifier,
+            object_type=obj_type,
+            object_identifier=obj.identifier,
+            parent=parent,
+        )
         if not _children_scope_matches(target, children_scope):
             continue
         identifier = obj.identifier

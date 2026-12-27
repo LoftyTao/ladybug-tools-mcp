@@ -13,7 +13,7 @@ from ladybug.monthlychart import MonthlyChart
 from ladybug_display.extension.hourlyplot import hourly_plot_to_vis_set
 from ladybug_display.extension.monthlychart import monthly_chart_to_vis_set
 
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 from garden.data_collection import collection_from_dict, load_data_collection
 from garden.manifest import GardenManifest
 from garden.paths import slugify_name, to_posix_relative

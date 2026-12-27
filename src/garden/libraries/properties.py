@@ -33,7 +33,7 @@ try:
 except ImportError:
     ExhaustAir = None  # type: ignore[assignment]
 
-from ladybug_tools_mcp.contracts import (
+from garden.contracts import (
     make_garden_properties_library_target,
     make_persistence_receipt,
     make_report,

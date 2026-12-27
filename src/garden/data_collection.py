@@ -36,7 +36,7 @@ from ladybug_comfort.degreetime import cooling_degree_time, heating_degree_time
 from garden.analysis_period import analysis_period_from_input
 from garden.manifest import GardenManifest, utc_now_iso
 from garden.paths import slugify_name, to_posix_relative
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 
 DATA_COLLECTION_TARGET_TYPE = "ladybug_data_collection"
 DATA_COLLECTION_ARTIFACT_TYPE = "data_collection_json"
@@ -572,7 +572,24 @@ def _calculate_degree_days(
         raise ValueError("degree_day_type must be one of: heating, cooling, both.")
     h_base = float(base_temperature) if base_temperature is not None else float(heating_base_temperature)
     c_base = float(base_temperature) if base_temperature is not None else float(cooling_base_temperature)
-    ts = max(1, int(getattr(col.header.analysis_period, "timestep", 1) or 1))
+
+    # Balance temperatures are specified in Celsius; normalize convertible temperature inputs to C
+    # so equivalent physical temperatures (e.g. 50 F and 10 C) yield identical degree-time totals.
+    work_col = col
+    header_unit = str(getattr(work_col.header, "unit", "") or "")
+    header_dt = getattr(work_col.header, "data_type", None)
+    if (
+        header_unit != "C"
+        and header_dt is not None
+        and hasattr(header_dt, "is_unit_acceptable")
+        and header_dt.is_unit_acceptable("C")
+    ):
+        work_col = work_col.to_unit("C")
+
+    is_daily = isinstance(work_col, DailyCollection)
+    ts = max(1, int(getattr(work_col.header.analysis_period, "timestep", 1) or 1))
+    hours_per_step = 24.0 if is_daily else (1.0 / float(ts))
+
     outputs: dict[str, Any] = {}
     summary_dd: dict[str, Any] = {}
     for kind, fn, dt_cls, b_temp in [
@@ -581,20 +598,21 @@ def _calculate_degree_days(
     ]:
         if mode not in {kind, "both"}:
             continue
-        deg_vals = [float(fn(float(v), b_temp)) for v in col.values]
-        dd_unit = "degF-hours" if str(col.header.unit) == "F" else "degC-hours"
-        meta = dict(col.header.metadata or {})
+        raw_deltas = [float(fn(float(v), b_temp)) for v in work_col.values]
+        deg_hour_vals = [d * hours_per_step for d in raw_deltas]
+        dd_unit = "degF-hours" if str(work_col.header.unit) == "F" else "degC-hours"
+        meta = dict(work_col.header.metadata or {})
         meta["base_temperature"] = b_temp
         hdr = Header(
             dt_cls(),
             dd_unit,
-            col.header.analysis_period,
+            work_col.header.analysis_period,
             metadata=meta,
         )
-        if isinstance(col, HourlyContinuousCollection):
-            dd_col = HourlyContinuousCollection(hdr, deg_vals)
+        if isinstance(work_col, HourlyContinuousCollection):
+            dd_col = HourlyContinuousCollection(hdr, deg_hour_vals)
         else:
-            dd_col = type(col)(hdr, deg_vals, col.datetimes)
+            dd_col = type(work_col)(hdr, deg_hour_vals, work_col.datetimes)
         saved_dd = save_data_collection(
             garden_root=garden_root_path,
             data_collection=dd_col,
@@ -608,10 +626,11 @@ def _calculate_degree_days(
             },
         )
         outputs[kind] = saved_dd
+        total_degree_hours = float(sum(deg_hour_vals))
         summary_dd[kind] = {
             "base_temperature": b_temp,
-            "degree_hours_total": float(sum(deg_vals)),
-            "degree_days_total": float(sum(deg_vals) / (24.0 * ts)),
+            "degree_hours_total": total_degree_hours,
+            "degree_days_total": float(total_degree_hours / 24.0),
             "target": saved_dd["target"],
         }
     primary_key = "heating" if "heating" in outputs else "cooling"
@@ -766,8 +785,19 @@ def analyze_data_collection(
             created_col = col_cls(hdr, values)
         else:
             parsed_dts = [_parse_datetime_item(dt) for dt in (datetimes or [])]
-            if not parsed_dts and col_cls is DailyCollection:
-                parsed_dts = [Date(dt.month, dt.day, dt.leap_year) for dt in hdr.analysis_period.datetimes[::24 * hdr.analysis_period.timestep]]
+            if col_cls is DailyCollection:
+                if parsed_dts:
+                    parsed_dts = [
+                        dt.doy if isinstance(dt, (Date, DateTime)) else int(dt)
+                        for dt in parsed_dts
+                    ]
+                else:
+                    parsed_dts = [
+                        dt.doy
+                        for dt in hdr.analysis_period.datetimes[
+                            :: 24 * hdr.analysis_period.timestep
+                        ]
+                    ]
             elif not parsed_dts and col_cls is MonthlyCollection:
                 parsed_dts = sorted(set(hdr.analysis_period.months_int))
             elif not parsed_dts and col_cls is MonthlyPerHourCollection:
@@ -989,12 +1019,16 @@ def analyze_data_collection(
             if area is None or area <= 0:
                 raise ValueError("area must be a positive number for operation='normalize_by_area'.")
             out_col = col.normalize_by_area(area, area_unit)
+        elif op in {"aggregate_by_area", "denormalize_by_area", "to_total_by_area"}:
+            if area is None or area <= 0:
+                raise ValueError(f"area must be a positive number for operation={op!r}.")
+            out_col = col.aggregate_by_area(area, area_unit)
         else:
             raise ValueError(
                 f"Unsupported aggregate operation {op!r}. Allowed: daily, monthly, monthly_per_hour, "
                 "to_time_aggregated, to_time_rate_of_change, interpolate_holes, "
                 "convert_to_culled_timestep, interpolate_to_timestep, normalize_by_area, "
-                "degree_days, heating_degree_days, cooling_degree_days."
+                "aggregate_by_area, degree_days, heating_degree_days, cooling_degree_days."
             )
         return _persist_collection_result(
             garden_root_path=garden_root_path,

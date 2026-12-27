@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ladybug_tools_mcp.contracts import (
+from garden.contracts import (
     BuildingModelTargetRef,
     DataCollectionTargetRef,
     WeatherTargetRef,
@@ -130,113 +130,81 @@ def _coerce_point_input(value: Any, field_name: str) -> dict[str, Any] | list[fl
     raise ValueError(f"{field_name} must be a [x, y, z] list or Point3D dict.")
 
 
+NumericSeries = dict[str, Any] | list[float] | float
+
+
 class ComfortCalculationArgs(BaseModel):
     """Validated top-level arguments for ``LB_Calculate_Comfort``."""
 
     model_config = ConfigDict(extra="forbid")
 
-    garden_root: str
-    model: ComfortModelName
-    weather_target: dict[str, Any] | None = None
-    epw_path: str | None = None
-    include_wind: bool = True
-    include_sun: bool = True
-    location: dict[str, Any] | None = None
-    solarcal_type: SolarCalVariant = "outdoor"
-    direct_normal_solar_target: dict[str, Any] | None = None
-    diffuse_horizontal_solar_target: dict[str, Any] | None = None
-    direct_horizontal_solar_target: dict[str, Any] | None = None
-    reflected_horizontal_solar_target: dict[str, Any] | None = None
-    horizontal_infrared_target: dict[str, Any] | None = None
-    surface_temperatures: Any = None
-    longwave_mrt: Any = None
-    fraction_body_exposed: Any = None
-    sky_exposure: Any = None
-    floor_reflectance: Any = None
-    window_transmittance: Any = None
-    avg_month: bool = True
-    outdoor_temperature: Any = None
-    max_clo: float = 1.0
-    max_clo_temp: float = -5.0
-    min_clo: float = 0.46
-    min_clo_temp: float = 26.0
-    local_discomfort_type: LocalDiscomfortVariant = "radiant_asymmetry_ppd"
-    radiant_temperature_difference: Any = None
-    asymmetry_type: int | str = 0
-    predicted_mean_vote: Any = None
-    air_speed_at_ankle: Any = None
-    heat_stress_index: HeatStressVariant = "wbgt"
-    dew_point_temperature_target: dict[str, Any] | None = None
-    output_metrics: list[str] | None = None
-    air_temperature_target: dict[str, Any] | None = None
-    relative_humidity_target: dict[str, Any] | None = None
-    mean_radiant_temperature_target: dict[str, Any] | None = None
-    wind_speed_target: dict[str, Any] | None = None
-    outdoor_temperature_target: dict[str, Any] | None = None
-    operative_temperature_target: dict[str, Any] | None = None
-    air_speed_target: dict[str, Any] | None = None
-    air_speed: Any = None
-    met_rate: Any = None
-    clo_value: Any = None
-    external_work: Any = None
-    barometric_pressure: Any = None
-    strategies: list[str] | dict[str, Any] | None = None
-    passive_strategy_parameters: dict[str, Any] | None = None
-    incident_irradiance_target: dict[str, Any] | None = None
-    merge_polygons: bool = True
-    solar_altitude: float | None = None
-    direct_normal_solar: float | None = None
-    diffuse_horizontal_solar: float | None = None
-    horizontal_infrared: float | None = None
-    human_position: dict[str, Any] | list[float] | None = None
-    human_height: float = 1.8
-    human_point_count: int = 1
-    context_geometry: list[dict[str, Any]] | None = None
-    model_target: dict[str, Any] | None = None
-    north_angle: float = 0.0
-    sun_up_hours_path: str | None = None
-    indirect_ill_path: str | None = None
-    direct_ill_path: str | None = None
-    reflected_ill_path: str | None = None
-    indirect_is_total: bool = False
-    comfort_parameter: dict[str, Any] | None = None
-    identifier: str | None = None
-    return_data_collection: bool = False
-
-    @field_validator("max_clo", "min_clo")
-    @classmethod
-    def _validate_non_negative_clo(cls, value: float) -> float:
-        if value < 0.0:
-            raise ValueError("clo bounds must be >= 0.")
-        return value
-
-    @field_validator("solar_altitude")
-    @classmethod
-    def _validate_solar_altitude(cls, value: float | None) -> float | None:
-        if value is not None and not (-90.0 <= value <= 90.0):
-            raise ValueError("solar_altitude must be between -90 and 90 degrees.")
-        return value
-
-    @field_validator("direct_normal_solar", "diffuse_horizontal_solar", "horizontal_infrared")
-    @classmethod
-    def _validate_non_negative_solar(cls, value: float | None) -> float | None:
-        if value is not None and value < 0.0:
-            raise ValueError("Solar/infrared irradiance must be >= 0.")
-        return value
-
-    @field_validator("human_height")
-    @classmethod
-    def _validate_human_height(cls, value: float) -> float:
-        if value <= 0.0:
-            raise ValueError("human_height must be > 0.")
-        return value
-
-    @field_validator("human_point_count")
-    @classmethod
-    def _validate_human_point_count(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("human_point_count must be >= 1.")
-        return value
+    garden_root: str = Field(description="Garden root directory.")
+    model: ComfortModelName = Field(description="Thermal comfort model.")
+    weather_target: dict[str, Any] | None = Field(None, description="EPW weather target shortcut.")
+    epw_path: str | None = Field(None, description="EPW path shortcut.")
+    include_wind: bool = Field(True, description="Include EPW wind speed.")
+    include_sun: bool = Field(True, description="Include SolarCal MRT.")
+    location: dict[str, Any] | None = Field(None, description="Location dict (SolarCal).")
+    solarcal_type: SolarCalVariant = Field('outdoor', description="outdoor, indoor, horizontal, horizontal_ref.")
+    direct_normal_solar_target: dict[str, Any] | None = Field(None, description="Direct normal solar target (W/m2).")
+    diffuse_horizontal_solar_target: dict[str, Any] | None = Field(None, description="Diffuse horizontal solar target (W/m2).")
+    direct_horizontal_solar_target: dict[str, Any] | None = Field(None, description="Direct horizontal solar target (W/m2).")
+    reflected_horizontal_solar_target: dict[str, Any] | None = Field(None, description="Reflected horizontal solar target (W/m2).")
+    horizontal_infrared_target: dict[str, Any] | None = Field(None, description="Horizontal IR target (W/m2).")
+    surface_temperatures: NumericSeries | None = Field(None, description="Surface temp C.")
+    longwave_mrt: NumericSeries | None = Field(None, description="Longwave MRT C.")
+    fraction_body_exposed: NumericSeries | None = Field(None, description="Exposed fraction 0-1.")
+    sky_exposure: NumericSeries | None = Field(None, description="Sky view 0-1.")
+    floor_reflectance: NumericSeries | None = Field(None, description="Floor reflectance 0-1.")
+    window_transmittance: NumericSeries | None = Field(None, description="Window transmittance 0-1.")
+    avg_month: bool = Field(True, description="Monthly running-mean flag.")
+    outdoor_temperature: NumericSeries | None = Field(None, description="Outdoor temp C.")
+    max_clo: float = Field(1.0, ge=0, description="Max clo (clo_schiavon).")
+    max_clo_temp: float = Field(-5.0, description="Temp C at max_clo.")
+    min_clo: float = Field(0.46, ge=0, description="Min clo (clo_schiavon).")
+    min_clo_temp: float = Field(26.0, description="Temp C at min_clo.")
+    local_discomfort_type: LocalDiscomfortVariant = Field('radiant_asymmetry_ppd', description="radiant_asymmetry_ppd or ankle_draft_ppd.")
+    radiant_temperature_difference: NumericSeries | None = Field(None, description="Asymmetry temp diff C.")
+    asymmetry_type: int | str = Field(0, description="0/warm_ceiling..3/warm_wall.")
+    predicted_mean_vote: NumericSeries | None = Field(None, description="PMV.")
+    air_speed_at_ankle: NumericSeries | None = Field(None, description="Ankle air speed m/s.")
+    heat_stress_index: HeatStressVariant = Field('wbgt', description="wbgt, hi, humidex, wc, wc_temp, wc_index, at, di.")
+    dew_point_temperature_target: dict[str, Any] | None = Field(None, description="Dew-point C target (humidex).")
+    output_metrics: list[str] | None = Field(None, description="Extra output metrics list (e.g. ['pmv','ppd','set']).")
+    air_temperature_target: dict[str, Any] | None = Field(None, description="Air temp C target (optional w/ EPW shortcut).")
+    relative_humidity_target: dict[str, Any] | None = Field(None, description="Relative humidity % target.")
+    mean_radiant_temperature_target: dict[str, Any] | None = Field(None, description="Mean radiant temp C target (def air temp).")
+    wind_speed_target: dict[str, Any] | None = Field(None, description="Wind speed m/s target (def 0.5).")
+    outdoor_temperature_target: dict[str, Any] | None = Field(None, description="Outdoor temp C target (adaptive/night_flush).")
+    operative_temperature_target: dict[str, Any] | None = Field(None, description="Operative temp C target (adaptive).")
+    air_speed_target: dict[str, Any] | None = Field(None, description="Indoor air speed m/s target.")
+    air_speed: NumericSeries | None = Field(None, description="Air speed m/s (default 0.1).")
+    met_rate: NumericSeries | None = Field(None, description="Metabolic rate met (default 1.1).")
+    clo_value: NumericSeries | None = Field(None, description="Clothing clo (default 0.7).")
+    external_work: NumericSeries | None = Field(None, description="External work met (default 0).")
+    barometric_pressure: dict[str, Any] | float | None = Field(None, description="Pressure Pa (default 101325).")
+    strategies: list[str] | dict[str, Any] | None = Field(None, description="Passive strategies list (evaporative_cooling, night_flush, fan_use, internal_heat, passive_solar).")
+    passive_strategy_parameters: dict[str, Any] | None = Field(None, description="PassiveStrategyParameters dict.")
+    incident_irradiance_target: dict[str, Any] | None = Field(None, description="Incident irradiance target (passive_solar).")
+    merge_polygons: bool = Field(True, description="Merge PMV polygons (passive_strategy).")
+    solar_altitude: float | None = Field(None, ge=-90, le=90, description="Solar altitude deg (-90..90, scalar SolarCal).")
+    direct_normal_solar: float | None = Field(None, ge=0, description="Direct normal solar W/m2 (scalar SolarCal).")
+    diffuse_horizontal_solar: float | None = Field(None, ge=0, description="Diffuse horiz solar W/m2 (scalar SolarCal).")
+    horizontal_infrared: float | None = Field(None, ge=0, description="Horiz IR W/m2 (scalar outdoor SolarCal).")
+    human_position: dict[str, Any] | list[float] | None = Field(None, description="Occupant Point3D ([x,y,z]/dict) for ray-tracing.")
+    human_height: float = Field(1.8, gt=0, description="Standing height m (def 1.8).")
+    human_point_count: int = Field(1, ge=1, description="Sample count along human_height (def 1).")
+    context_geometry: list[dict[str, Any]] | None = Field(None, description="Context Face3D/Mesh3D dicts.")
+    model_target: dict[str, Any] | None = Field(None, description="Honeybee Model shading target.")
+    north_angle: float = Field(0.0, description="North angle deg (CCW).")
+    sun_up_hours_path: str | None = Field(None, description="Sun-up-hours.txt path (map SolarCal).")
+    indirect_ill_path: str | None = Field(None, description="indirect.ill or total.ill path (map SolarCal).")
+    direct_ill_path: str | None = Field(None, description="direct.ill path (map SolarCal).")
+    reflected_ill_path: str | None = Field(None, description="reflected.ill path (map SolarCal).")
+    indirect_is_total: bool = Field(False, description="indirect_ill_path contains total irradiance.")
+    comfort_parameter: dict[str, Any] | None = Field(None, description="ComfortParameter dict.")
+    identifier: str | None = Field(None, description="Result identifier.")
+    return_data_collection: bool = Field(False, description="Return full DataCollection JSON.")
 
 
 def normalize_comfort_inputs(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -310,62 +278,48 @@ class DataCollectionAnalysisArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    garden_root: str
-    action: DataCollectionAction
-    data_collection: dict[str, Any] | None = None
-    data_collection_target: dict[str, Any] | None = None
-    data_collections: list[dict[str, Any]] | None = None
-    data_collection_targets: list[dict[str, Any]] | None = None
-    source_path: str | None = None
-    values: list[float] | None = None
-    collection_type: DataCollectionType = "HourlyContinuous"
-    header: dict[str, Any] | None = None
-    data_type: str | None = None
-    unit: str | None = None
-    analysis_period: dict[str, Any] | str | None = None
-    metadata: dict[str, Any] | None = None
-    datetimes: list[str | dict[str, Any]] | None = None
-    percentiles: list[float] | None = None
-    histogram_bins: int = 10
-    include_values: bool = False
-    max_values: int = 24
-    filter_type: FilterType | None = None
-    hoys: list[float] | None = None
-    greater_than: float | None = None
-    less_than: float | None = None
-    conditional_statement: str | None = None
-    pattern: list[bool | int] | None = None
-    operation: str | None = None
-    aggregation_method: AggregationMethod = "average"
-    percentile_value: float = 50.0
-    timestep: int = 1
-    cumulative: bool | None = None
-    area: float | None = None
-    area_unit: str = "m2"
-    target_unit: str | None = None
-    scalar: float | None = None
-    other_data_collection: dict[str, Any] | None = None
-    other_data_collection_target: dict[str, Any] | None = None
-    base_temperature: float | None = None
-    heating_base_temperature: float = 18.0
-    cooling_base_temperature: float = 23.0
-    degree_day_type: DegreeDayType = "both"
-    identifier: str | None = None
-    return_data_collection: bool = False
-
-    @model_validator(mode="after")
-    def _validate_bounds(self) -> DataCollectionAnalysisArgs:
-        if self.histogram_bins < 1:
-            raise ValueError("histogram_bins must be >= 1.")
-        if self.max_values < 1:
-            raise ValueError("max_values must be >= 1.")
-        if not (0.0 <= self.percentile_value <= 100.0):
-            raise ValueError("percentile_value must be between 0 and 100.")
-        if self.timestep < 1:
-            raise ValueError("timestep must be >= 1.")
-        if self.area is not None and self.area <= 0.0:
-            raise ValueError("area must be > 0.")
-        return self
+    garden_root: str = Field(description="Garden root directory.")
+    action: DataCollectionAction = Field(description="Operation category.")
+    data_collection: dict[str, Any] | None = Field(None, description="Inline DataCollection dict.")
+    data_collection_target: dict[str, Any] | None = Field(None, description="DataCollection target dict.")
+    data_collections: list[dict[str, Any]] | None = Field(None, description="List of DataCollection dicts.")
+    data_collection_targets: list[dict[str, Any]] | None = Field(None, description="List of DataCollection targets.")
+    source_path: str | None = Field(None, description="Import path.")
+    values: list[float] | None = Field(None, description="Values list.")
+    collection_type: DataCollectionType = Field('HourlyContinuous', description="HourlyContinuous, Daily, Monthly, MonthlyPerHour, etc.")
+    header: dict[str, Any] | None = Field(None, description="Header dict.")
+    data_type: str | None = Field(None, description="DataType name.")
+    unit: str | None = Field(None, description="Unit string.")
+    analysis_period: dict[str, Any] | str | None = Field(None, description="AnalysisPeriod.")
+    metadata: dict[str, Any] | None = Field(None, description="Metadata dict.")
+    datetimes: list[str | dict[str, Any]] | None = Field(None, description="DateTime list.")
+    percentiles: list[float] | None = Field(None, description="Percentiles 0-100.")
+    histogram_bins: int = Field(10, ge=1, description="Histogram bins.")
+    include_values: bool = Field(False, description="Include values.")
+    max_values: int = Field(24, ge=1, description="Max samples.")
+    filter_type: FilterType | None = Field(None, description="analysis_period, hoys, range, conditional_statement, pattern.")
+    hoys: list[float] | None = Field(None, description="HOYs list.")
+    greater_than: float | None = Field(None, description="Lower bound.")
+    less_than: float | None = Field(None, description="Upper bound.")
+    conditional_statement: str | None = Field(None, description="Condition expr.")
+    pattern: list[bool | int] | None = Field(None, description="Bool/0-1 mask.")
+    operation: str | None = Field(None, description="Operation (incl. degree_days).")
+    aggregation_method: AggregationMethod = Field('average', description="average, avg, total, percentile.")
+    percentile_value: float = Field(50.0, ge=0, le=100, description="Percentile 0-100.")
+    timestep: int = Field(1, ge=1, description="Timestep/hr.")
+    cumulative: bool | None = Field(None, description="Cumulative bool.")
+    area: float | None = Field(None, gt=0, description="Area divisor >0.")
+    area_unit: str = Field('m2', description="m2 or ft2.")
+    target_unit: str | None = Field(None, description="Target unit.")
+    scalar: float | None = Field(None, description="Scalar operand.")
+    other_data_collection: dict[str, Any] | None = Field(None, description="Second DataCollection.")
+    other_data_collection_target: dict[str, Any] | None = Field(None, description="Second target.")
+    base_temperature: float | None = Field(None, description="Single balance C.")
+    heating_base_temperature: float = Field(18.0, description="Heating balance C.")
+    cooling_base_temperature: float = Field(23.0, description="Cooling balance C.")
+    degree_day_type: DegreeDayType = Field('both', description="heating, cooling, both.")
+    identifier: str | None = Field(None, description="Identifier prefix.")
+    return_data_collection: bool = Field(False, description="Return DataCollection.")
 
 
 def normalize_data_collection_inputs(kwargs: dict[str, Any]) -> dict[str, Any]:

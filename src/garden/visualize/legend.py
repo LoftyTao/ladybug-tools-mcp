@@ -11,7 +11,7 @@ from ladybug.legend import (
     LegendParametersCategorized,
 )
 
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 ORIENTATIONS = {"vertical", "horizontal"}

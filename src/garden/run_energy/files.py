@@ -13,7 +13,7 @@ from honeybee_energy.result.eui import eui_from_sql
 from honeybee_energy.result.osw import OSW
 from honeybee_energy.run import run_idf, run_osw, to_openstudio_sim_folder
 
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 from garden.ironbug.runtime import extract_osm_version
 from garden.manifest import GardenManifest, utc_now_iso
 from garden.paths import to_posix_relative

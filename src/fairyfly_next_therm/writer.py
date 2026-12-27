@@ -4,7 +4,6 @@ import os
 import uuid
 import random
 import datetime
-import sys
 import zipfile
 import json
 import tempfile
@@ -84,32 +83,17 @@ def _surface_side_for_segment(shape, segment, side_sources, shape_sources):
 
 
 def _replace(source, target):
-    """Atomically publish a file on CPython and Rhino's IronPython host."""
+    """Atomically publish a file."""
     try:
-        _retry_file_op(lambda: _replace_once(source, target))
+        _retry_file_op(lambda: os.replace(source, target))
     except Exception as error:
-        detail = getattr(error, 'clsException', error)
-        raise IOError('THMZ publication failed: {} -> {}: {} ({!r})'.format(
-            source, target, detail, error))
-
-
-def _replace_once(source, target):
-    if sys.version_info[0] >= 3:
-        os.replace(source, target)
-    else:
-        from System.IO import File
-        File.Move(source, target, True)
+        raise IOError('THMZ publication failed: {} -> {}: {!r}'.format(
+            source, target, error))
 
 
 def _unlink(path):
-    """Remove a staging file on CPython and Rhino's IronPython host."""
-    def delete():
-        if sys.version_info[0] >= 3:
-            os.unlink(path)
-        else:
-            from System.IO import File
-            File.Delete(path)
-    _retry_file_op(delete)
+    """Remove a staging file."""
+    _retry_file_op(lambda: os.unlink(path))
 
 
 def _retry_file_op(operation, attempts=10, delay=0.25):
@@ -819,11 +803,8 @@ def shape_to_therm_xml_str(shape):
             be returned.
     """
     xml_root = shape_to_therm_xml(shape)
-    try:  # try to indent the XML to make it read-able
-        ET.indent(xml_root)
-        return ET.tostring(xml_root, encoding='unicode')
-    except AttributeError:  # we are in Python 2 and no indent is available
-        return ET.tostring(xml_root)
+    ET.indent(xml_root)
+    return ET.tostring(xml_root, encoding='unicode')
 
 
 def boundary_to_therm_xml_str(boundary):
@@ -834,11 +815,8 @@ def boundary_to_therm_xml_str(boundary):
             will be returned.
     """
     xml_root = boundary_to_therm_xml(boundary)
-    try:  # try to indent the XML to make it read-able
-        ET.indent(xml_root)
-        return ET.tostring(xml_root, encoding='unicode')
-    except AttributeError:  # we are in Python 2 and no indent is available
-        return ET.tostring(xml_root)
+    ET.indent(xml_root)
+    return ET.tostring(xml_root, encoding='unicode')
 
 
 def model_to_therm_xml_str(model, simulation_par=None):
@@ -854,11 +832,8 @@ def model_to_therm_xml_str(model, simulation_par=None):
     """
     # create the XML string
     xml_root = model_to_therm_xml(model, simulation_par)
-    try:  # try to indent the XML to make it read-able
-        ET.indent(xml_root, '\t')
-        return ET.tostring(xml_root, encoding='unicode')
-    except AttributeError:  # we are in Python 2 and no indent is available
-        return ET.tostring(xml_root)
+    ET.indent(xml_root, '\t')
+    return ET.tostring(xml_root, encoding='unicode')
 
 
 def model_to_thmz(model, output_file, simulation_par=None, rhino_mesh=False,
@@ -1102,10 +1077,5 @@ def model_to_thmz(model, output_file, simulation_par=None, rhino_mesh=False,
 
 def _xml_element_to_bytes(xml_root):
     """Serialize XML as UTF-8 for the THMZ archive."""
-    try:  # try to indent the XML to make it read-able
-        ET.indent(xml_root, '\t')
-        xml_bytes = ET.tostring(xml_root, encoding='utf-8',
-                                short_empty_elements=False)
-    except AttributeError:  # we are in Python 2 and no indent is available
-        xml_bytes = ET.tostring(xml_root, encoding='utf-8')
-    return xml_bytes
+    ET.indent(xml_root, '\t')
+    return ET.tostring(xml_root, encoding='utf-8', short_empty_elements=False)

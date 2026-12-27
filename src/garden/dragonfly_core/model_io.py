@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from collections import Counter
 import json
 from pathlib import Path
@@ -9,52 +10,18 @@ from typing import Any
 
 from dragonfly.model import Model
 
-from garden.dragonfly_core.targets import is_dragonfly_model_target
+from garden.dragonfly_core.targets import (
+    is_dragonfly_model_target,
+    normalize_dragonfly_object_target,
+)
 from garden.manifest import GardenManifest
 from garden.model_io import (
     _load_model,
-    _model_filename,
-    _model_target_for_manifest,
-    _resolve_model_target,
     _save_model,
+    resolve_model_target_for_object_targets,
 )
 from garden.paths import require_garden_root
-from ladybug_tools_mcp.contracts import make_report
-
-DRAGONFLY_MODELS_DIR = Path("models") / "dragonfly"
-
-
-def model_filename(model_identifier: str) -> str:
-    """Return the Garden file name for a Dragonfly model identifier."""
-    return _model_filename(model_identifier, "dragonfly")
-
-
-def dragonfly_model_path(garden_root: Path, model_identifier: str) -> Path:
-    """Return the DFJSON path for a model identifier."""
-    return garden_root / DRAGONFLY_MODELS_DIR / _model_filename(model_identifier, "dragonfly")
-
-
-def model_target_for_manifest(
-    garden_id: str,
-    model_identifier: str,
-    *,
-    path: str | None = None,
-) -> dict[str, Any]:
-    """Build a Dragonfly model target with optional Garden-relative path."""
-    return _model_target_for_manifest(garden_id, model_identifier, "dragonfly", path)
-
-
-def normalize_dragonfly_model_target(value: Any) -> dict[str, Any]:
-    """Validate and normalize a Dragonfly model target."""
-    if not is_dragonfly_model_target(value):
-        raise ValueError(
-            "Dragonfly model target must be a dict with target_type "
-            "'dragonfly_model' and a non-empty id."
-        )
-    target = dict(value)
-    target["domain"] = "dragonfly"
-    target["model_identifier"] = str(target["id"])
-    return target
+from garden.contracts import make_report
 
 
 def load_dragonfly_model(garden_root: Path, model_target: dict[str, Any]) -> Model:
@@ -62,7 +29,6 @@ def load_dragonfly_model(garden_root: Path, model_target: dict[str, Any]) -> Mod
     return _load_model(
         garden_root,
         model_target,
-        normalize_target=normalize_dragonfly_model_target,
         target_kind="dragonfly",
         loader=lambda path: Model.from_dfjson(str(path), cleanup_irrational=False),
     )
@@ -71,13 +37,19 @@ def load_dragonfly_model(garden_root: Path, model_target: dict[str, Any]) -> Mod
 def resolve_model_target(
     garden_root: Path,
     model_target: dict[str, Any] | None = None,
+    *,
+    object_targets: Sequence[dict[str, Any]] = (),
+    target_labels: Sequence[str] | None = None,
+    manifest: GardenManifest | None = None,
 ) -> tuple[GardenManifest, dict[str, Any]]:
-    """Resolve an explicit Dragonfly model target or the Garden base Dragonfly model."""
-    return _resolve_model_target(
+    """Resolve an explicit Dragonfly model target, object-owned model, or Garden base model."""
+    return resolve_model_target_for_object_targets(
         garden_root,
-        model_target,
         domain="dragonfly",
-        normalize_target=normalize_dragonfly_model_target,
+        model_target=model_target,
+        object_targets=object_targets,
+        target_labels=target_labels,
+        manifest=manifest,
     )
 
 
@@ -90,6 +62,7 @@ def save_dragonfly_model(
     indent: int | None = 2,
     included_prop: list[str] | None = None,
     set_base: bool = False,
+    staged_deletes: Sequence[str] = (),
 ) -> tuple[dict[str, Any], str]:
     """Save a Dragonfly model into Garden authoring truth and update manifest."""
     output_name = name or model.identifier
@@ -101,6 +74,64 @@ def save_dragonfly_model(
         output_name=output_name,
         content=content,
         set_base=set_base,
+        staged_deletes=staged_deletes,
+    )
+
+
+def load_target_model(
+    garden_root: str,
+    model_target: dict[str, Any] | None,
+    *,
+    object_targets: Sequence[dict[str, Any]] = (),
+    target_labels: Sequence[str] | None = None,
+    host_target: dict[str, Any] | None = None,
+    expected_host_type: str | None = None,
+    story_target: dict[str, Any] | None = None,
+    room2d_target: dict[str, Any] | None = None,
+) -> tuple[Path, GardenManifest, dict[str, Any], Model]:
+    """Resolve geometry hosts and selected objects against a single Garden snapshot."""
+    root = require_garden_root(garden_root)
+    manifest = GardenManifest.read(root)
+    if host_target is not None and (
+        expected_host_type == "model" or (expected_host_type is None and is_dragonfly_model_target(host_target))
+    ):
+        _, host_model = resolve_model_target(root, host_target, manifest=manifest)
+        if model_target is not None:
+            _, selected = resolve_model_target(root, model_target, manifest=manifest)
+            if selected != host_model:
+                raise ValueError("host_target and model_target identify different Dragonfly models.")
+        model_target, host_target = host_model, None
+
+    objects = list(object_targets)
+    labels = list(target_labels) if target_labels is not None else [f"targets[{i}]" for i in range(len(objects))]
+    for label, ref, expected in (
+        ("host_target", host_target, expected_host_type),
+        ("story_target", story_target, "story"),
+        ("room2d_target", room2d_target, "room2d"),
+    ):
+        if ref is not None:
+            objects.append(normalize_dragonfly_object_target(ref, expected_type=expected))
+            labels.append(label)
+    _, resolved = resolve_model_target(
+        root, model_target, object_targets=objects, target_labels=labels, manifest=manifest,
+    )
+    return root, manifest, resolved, load_dragonfly_model(root, resolved)
+
+
+def save_changed_model(
+    garden_root: Path,
+    manifest: GardenManifest,
+    model_target: dict[str, Any],
+    model: Model,
+    *,
+    staged_deletes: Sequence[str] = (),
+) -> tuple[dict[str, Any], str]:
+    """Keep the registered file name and base selection when saving edits."""
+    return save_dragonfly_model(
+        garden_root, manifest, model,
+        name=model_target["model_identifier"],
+        set_base=manifest.base_dragonfly_model == model_target,
+        staged_deletes=staged_deletes,
     )
 
 
@@ -163,6 +194,7 @@ def validate_dragonfly_model(
     is_valid = len(issues) == 0
 
     return {
+        "model_target": resolved_model_target,
         "is_valid": is_valid,
         "valid": is_valid,
         "issues": issues,

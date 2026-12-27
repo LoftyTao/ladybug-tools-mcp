@@ -404,16 +404,6 @@ def room_codes(identifiers: Iterable[str]) -> dict[str, str]:
     return result
 
 
-def source_room_codes(manifest: dict) -> dict[str, str]:
-    result = {}
-    for row in manifest.get("rooms", []):
-        code = row.get("native_code", row["identifier"])
-        if code in result:
-            raise ValueError("Native room mapping requires unique calculation codes")
-        result[code] = row["identifier"]
-    return result
-
-
 def inspect_model(model) -> dict:
     issues = []
     faces = [face for room in model.rooms for face in room.faces]

@@ -709,10 +709,6 @@ class Transient(_ThermConditionBase):
         """Timesteps as (index, step) pairs sorted by index."""
         return sorted(self._timesteps.items())
 
-    @staticmethod
-    def _step_value(step, key):
-        return step[key]
-
     def _timestep_element(self, parent, tag, index, step, fields):
         """Append a timestep record element to a parent element."""
         record = ET.SubElement(parent, tag)
@@ -890,15 +886,6 @@ class Transient(_ThermConditionBase):
                                  'this object cannot preserve them.'.format(
                                      self.display_name, index, omitted))
         return xml_root
-
-    def to_timestep_xml_str(self):
-        """Get a THERM XML string for the timestep input member."""
-        xml_root = self.to_timestep_xml()
-        try:  # try to indent the XML to make it read-able
-            ET.indent(xml_root)
-            return ET.tostring(xml_root, encoding='unicode')
-        except AttributeError:  # we are in Python 2 and no indent is available
-            return ET.tostring(xml_root)
 
     def to_transient_data_xml(self, boundary_element, segment_length):
         """Write the Boundary/TransientData block of a THERM Model Boundary.
@@ -1260,11 +1247,6 @@ class Transient(_ThermConditionBase):
                     context, child_path, child.tail))
 
     @classmethod
-    def timesteps_from_xml_str(cls, xml_str):
-        """Create a timestep dictionary from an XML text string."""
-        return cls.timesteps_from_xml(ET.fromstring(xml_str))
-
-    @classmethod
     def from_dict(cls, data):
         """Create a Transient condition from a dictionary.
 
@@ -1435,11 +1417,8 @@ class Transient(_ThermConditionBase):
     def to_therm_xml_str(self):
         """Get an THERM XML string of the condition."""
         xml_root = self.to_therm_xml()
-        try:  # try to indent the XML to make it read-able
-            ET.indent(xml_root)
-            return ET.tostring(xml_root, encoding='unicode')
-        except AttributeError:  # we are in Python 2 and no indent is available
-            return ET.tostring(xml_root)
+        ET.indent(xml_root)
+        return ET.tostring(xml_root, encoding='unicode')
 
     def to_dict(self):
         """Transient dictionary representation."""

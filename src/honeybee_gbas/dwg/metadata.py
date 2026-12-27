@@ -9,7 +9,6 @@ from honeybee.model import Model
 from ladybug_geometry.geometry3d import Face3D, Plane, Vector3D
 
 from .. import energy, model as hb
-from ..model import source_room_codes
 from .records import add_properties, attach_xrecords
 
 
@@ -249,44 +248,6 @@ def compare_boundary_conditions(model, report, entities):
     complete = len(identifiers) == len(set(identifiers)) and set(identifiers) == set(faces)
     return {"scope": "Source thermal boundary identities versus independently decoded native catalogs, base modes and exact boundary property records", "passed": complete and all(row["passed"] for row in records), "complete": complete, "records": records, "host_validation": "pending", "air_mixing": "calculation_mapping_pending"}
 
-
-def compare_assembled_boundaries(model, manifest, native_report):
-    assembly = native_report.get("result") or native_report.get("assembly") or {}
-    code_sources = source_room_codes(manifest)
-    rooms = {code_sources.get(row["code"], row["code"]): row for floor in assembly.get("floors", []) for row in floor.get("room_details", [])}
-    enclosures = {str(row["handle"]).upper(): row for floor in assembly.get("floors", []) for key in ("wall_details", "floor_details") for row in floor.get(key, []) if row.get("handle")}
-    room_handles = {row["handle"]: row["identifier"] for row in manifest["rooms"]}
-    source_faces = {face.identifier for room in model.rooms for face in room.faces if boundary_kind(face) in {"Adiabatic", "AirBoundary"}}
-    records = []
-
-    def flags(row):
-        value = row.get("flags_hex", "0")
-        return int(value, 16) if isinstance(value, str) else int(value)
-
-    for entry in manifest.get("boundary_conditions", {}).get("faces", []):
-        matched = bool(entry["native"])
-        for binding in entry["native"]:
-            representation = binding["representation"]
-            if representation in {"native_room_virtual_floor", "native_adjacent_virtual_floor", "native_room_insulated_floor"}:
-                room = rooms.get(room_handles.get(binding["handle"]), {})
-                if representation == "native_room_insulated_floor":
-                    valid = bool(flags(room) & 0x10)
-                else:
-                    floors = room.get("floor_details", [])
-                    valid = bool(flags(room) & 2) and bool(floors) and all(flags(floor) & 0x40 for floor in floors)
-                    if valid and representation == "native_adjacent_virtual_floor":
-                        lower = rooms.get(entry["source_room"], {})
-                        valid = bool(set(lower.get("ceiling_object_ids", [])).intersection(room.get("floor_object_ids", [])))
-            else:
-                enclosure = enclosures.get(format(binding["handle"], "X"), {})
-                mask = 0x40 if representation == "native_virtual_wall" else 2
-                valid = bool(flags(enclosure) & mask)
-            matched = matched and valid
-        records.append({"identifier": entry["identifier"], "boundary_condition": entry["boundary_condition"], "passed": bool(matched), "native_representations": [row["representation"] for row in entry["native"]]})
-    identifiers = [row["identifier"] for row in records]
-    complete = len(identifiers) == len(set(identifiers)) and set(identifiers) == source_faces
-    passed = native_report.get("status") in {"completed", "review_required"} and assembly.get("assembled") is True and complete and all(row["passed"] for row in records)
-    return {"scope": "BESI assembled insulation and virtual enclosure flags, room floor flags and shared native floor object identities", "passed": bool(passed), "complete": complete, "records": records, "calculation_loads": "pending", "air_mixing": "pending"}
 
 PROJECT_MARKER = "8A358EF8-94D1-4088-8EAB-FD7FE4D41004"
 

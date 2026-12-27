@@ -4,9 +4,6 @@ from fairyfly_next_therm.condition.steadystate import SteadyState
 from fairyfly_next_therm.condition.transient import Transient
 
 
-CONDITION_TYPES = ('SteadyState', 'Transient')
-
-
 def dict_to_condition(condition_dict, raise_exception=True):
     """Get a Python object of any condition from a dictionary.
 

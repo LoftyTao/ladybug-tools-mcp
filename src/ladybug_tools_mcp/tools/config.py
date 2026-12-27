@@ -7,6 +7,7 @@ from typing import Annotated
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import READ_ONLY
 from ladybug_tools_mcp.contracts import RuntimeConfigResultModel, validate_output
 
 
@@ -15,6 +16,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="LB_Get_Runtime_Config",
+        annotations=READ_ONLY,
         description=(
             'Diagnose the local Ladybug Tools runtime configuration for Radiance, OpenStudio, '
             'EnergyPlus, URBANopt, THERM (bundled pyHygroThermFEM-Fairyfly + Gmsh), and Ironbug.Console. '
@@ -33,6 +35,7 @@ def register(mcp: FastMCP) -> None:
             "therm",
             "urbanopt",
         },
+        timeout=30,
     )
     def get_ladybug_tools_config(
         include_path_updates: Annotated[

@@ -2,80 +2,37 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
+from garden.targets import ModelTarget, ObjectTarget
 
 DRAGONFLY_OBJECT_TARGET_TYPE = "dragonfly_object"
 
-_TModel = TypeVar("_TModel", bound=BaseModel)
 
-
-class DragonflyModelTarget(BaseModel):
-    """Pydantic schema for a Dragonfly model typed target."""
-
-    model_config = ConfigDict(extra="allow")
-
+class DragonflyModelTarget(ModelTarget):
     target_type: Literal["dragonfly_model"]
-    id: StrictStr = Field(min_length=1)
 
 
-class DragonflyObjectTarget(BaseModel):
-    """Pydantic schema for a Dragonfly object typed target."""
-
-    model_config = ConfigDict(extra="allow")
-
+class DragonflyObjectTarget(ObjectTarget):
     target_type: Literal["dragonfly_object"]
     domain: Literal["dragonfly"]
-    model_identifier: StrictStr = Field(min_length=1)
-    object_type: StrictStr = Field(min_length=1)
-    object_identifier: StrictStr = Field(min_length=1)
-
-
-def _matches_model(model_cls: type[BaseModel], value: Any) -> bool:
-    if not isinstance(value, dict):
-        return False
-    try:
-        model_cls.model_validate(value)
-    except ValidationError:
-        return False
-    return True
-
-
-def _validate_dict_model(model_cls: type[_TModel], value: Any, error_message: str) -> _TModel:
-    if not isinstance(value, dict):
-        raise ValueError(error_message)
-    try:
-        return model_cls.model_validate(value)
-    except ValidationError as exc:
-        raise ValueError(error_message) from exc
 
 
 def is_dragonfly_model_target(value: Any) -> bool:
-    """Return whether a value is a Dragonfly model typed target."""
-    return _matches_model(DragonflyModelTarget, value)
+    return DragonflyModelTarget.matches(value)
 
 
-def is_dragonfly_object_target(value: Any) -> bool:
-    """Return whether a value is a Dragonfly object typed target."""
-    return _matches_model(DragonflyObjectTarget, value)
+def normalize_dragonfly_model_target(value: Any) -> dict[str, Any]:
+    return DragonflyModelTarget.normalize(value, "dragonfly")
 
 
-def normalize_dragonfly_object_target(
-    value: Any,
-    *,
-    expected_type: str | None = None,
-) -> dict[str, Any]:
-    """Validate one Dragonfly object target dict."""
-    error_message = (
-        f"Expected a Dragonfly {expected_type} typed target dict."
-        if expected_type
-        else "Expected a Dragonfly object typed target dict."
+def normalize_dragonfly_object_target(value: Any, *, expected_type: str | None = None) -> dict[str, Any]:
+    target = DragonflyObjectTarget.parse(
+        value, "Expected a Dragonfly object typed target dict with target_type 'dragonfly_object'."
     )
-    parsed = _validate_dict_model(DragonflyObjectTarget, value, error_message)
-    if expected_type is not None and parsed.object_type != expected_type:
-        raise ValueError(error_message)
-    return parsed.model_dump()
+    if expected_type is not None and target["object_type"] != expected_type:
+        raise ValueError(f"Expected a Dragonfly {expected_type} typed target dict.")
+    return target
 
 
 def make_dragonfly_object_target(
@@ -108,13 +65,3 @@ def make_dragonfly_object_target(
     if path:
         target["path"] = path
     return target
-
-
-def object_summary(target: dict[str, Any], object_dict: dict[str, Any]) -> dict[str, Any]:
-    """Build a compact Dragonfly object summary."""
-    return {
-        "target": target,
-        "identifier": object_dict.get("identifier"),
-        "display_name": object_dict.get("display_name"),
-        "type": object_dict.get("type"),
-    }

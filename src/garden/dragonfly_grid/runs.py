@@ -13,7 +13,12 @@ from dragonfly_energy.run import run_default_report as sdk_run_default_report
 from dragonfly_energy.run import run_reopt as sdk_run_reopt
 from dragonfly_energy.run import run_rnm as sdk_run_rnm
 
-from garden.background import submit_worker_process
+from garden.background import (
+    _json_safe,
+    _record_worker_pid,
+    _worker_environment,
+    submit_worker_process,
+)
 
 from garden.ladybug_tools_config import REQUIRED_RUNTIME_VERSIONS, urbanopt_runtime_env, write_urbanopt_bundle_config
 from garden.manifest import GardenManifest, utc_now_iso, write_json_file
@@ -33,7 +38,7 @@ from garden.urbanopt_cli import (
     run_urbanopt_rnm_with_cli_bundle,
     urbanopt_engine_config,
 )
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 from .authoring import OPENDSS_RESULT_ARTIFACT_TYPE
 
@@ -75,7 +80,6 @@ _GRID_RUNS = RunManager(
     default_recipe="rnm",
     allowed_recipes=GRID_RUN_RECIPES,
     per_recipe_index=True,
-    use_uuid_fallback=True,
     not_found_label="Dragonfly Grid",
     public_fields=(
         "run_id",
@@ -94,47 +98,8 @@ _GRID_RUNS = RunManager(
         "outputs",
         "error",
     ),
-    ledger=RunLedger(lock="file", atomic=True, recover_trailing_json=True, empty_is_empty=True),
+    ledger=RunLedger(empty_is_empty=True),
 )
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, dict):
-        return {str(key): _json_safe(val) for key, val in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _worker_environment(
-    garden_root: Path,
-    run_dir: Path,
-    *,
-    extra: dict[str, str] | None = None,
-) -> dict[str, str]:
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    temp_dir = (garden_root / "tmp" / run_dir.name).resolve()
-    temp_dir.relative_to(garden_root)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    env["TEMP"] = str(temp_dir)
-    env["TMP"] = str(temp_dir)
-    if extra:
-        env.update(extra)
-    return env
-
-
-def _record_worker_pid(root: Path, recipe: str, run_id: str, proc: Any) -> None:
-    worker_pid = getattr(proc, "pid", None)
-    if worker_pid is None:
-        return
-    current = _GRID_RUNS.get(root, run_id, recipe=recipe)
-    if current is not None and current.get("worker_pid") is None:
-        current["worker_pid"] = worker_pid
-        _GRID_RUNS.upsert(root, current, recipe=recipe)
 
 
 def poll_grid_run(
@@ -147,8 +112,7 @@ def poll_grid_run(
     """Read one Dragonfly Electric Grid run ledger record."""
     root = require_garden_root(garden_root)
     manifest = GardenManifest.read(root)
-    resolved_id = _GRID_RUNS.resolve_run_id(run_target, run_id, recipe=recipe)
-    record = _GRID_RUNS.require(root, resolved_id, recipe=recipe)
+    _, record = _GRID_RUNS.resolve_record(root, run_target, run_id, garden_id=manifest.garden_id, recipe=recipe)
     return _result_from_record(root, manifest, record)
 
 
@@ -237,7 +201,7 @@ def start_rnm(
                 cwd=root,
                 environment=_worker_environment(root, run_dir),
             )
-            _record_worker_pid(root, "rnm", normalized_run_id, proc)
+            _record_worker_pid(_GRID_RUNS, root, normalized_run_id, proc, recipe="rnm")
         except Exception as exc:
             _complete_with_error(root, "rnm", normalized_run_id, str(exc))
     latest = _GRID_RUNS.get(root, normalized_run_id, recipe="rnm") or record
@@ -292,7 +256,7 @@ def start_opendss(
                 cwd=root,
                 environment=_worker_environment(root, run_dir),
             )
-            _record_worker_pid(root, "opendss", normalized_run_id, proc)
+            _record_worker_pid(_GRID_RUNS, root, normalized_run_id, proc, recipe="opendss")
         except Exception as exc:
             _complete_with_error(root, "opendss", normalized_run_id, str(exc))
     latest = _GRID_RUNS.get(root, normalized_run_id, recipe="opendss") or record
@@ -392,7 +356,7 @@ def start_reopt(
                 cwd=root,
                 environment=_worker_environment(root, run_dir, extra=extra_env),
             )
-            _record_worker_pid(root, "reopt", normalized_run_id, proc)
+            _record_worker_pid(_GRID_RUNS, root, normalized_run_id, proc, recipe="reopt")
         except Exception as exc:
             _complete_with_error(root, "reopt", normalized_run_id, str(exc))
     latest = _GRID_RUNS.get(root, normalized_run_id, recipe="reopt") or record

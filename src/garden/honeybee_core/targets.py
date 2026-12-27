@@ -2,86 +2,37 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
-
-_TModel = TypeVar("_TModel", bound=BaseModel)
+from garden.targets import ModelTarget, ObjectTarget, object_summary as object_summary
 
 
-class HoneybeeModelTarget(BaseModel):
-    """Pydantic schema for a Honeybee model typed target."""
-
-    model_config = ConfigDict(extra="allow")
-
+class HoneybeeModelTarget(ModelTarget):
     target_type: Literal["honeybee_model"]
-    id: StrictStr = Field(min_length=1)
 
 
-class HoneybeeObjectTarget(BaseModel):
-    """Pydantic schema for a Honeybee object typed target."""
-
-    model_config = ConfigDict(extra="allow")
-
+class HoneybeeObjectTarget(ObjectTarget):
     target_type: Literal["honeybee_object"]
     domain: Literal["honeybee"]
-    model_identifier: StrictStr = Field(min_length=1)
-    object_type: StrictStr = Field(min_length=1)
-    object_identifier: StrictStr = Field(min_length=1)
-
-
-def _matches_model(model_cls: type[BaseModel], value: Any) -> bool:
-    if not isinstance(value, dict):
-        return False
-    try:
-        model_cls.model_validate(value)
-    except ValidationError:
-        return False
-    return True
-
-
-def _validate_dict_model(model_cls: type[_TModel], value: Any, error_message: str) -> _TModel:
-    if not isinstance(value, dict):
-        raise ValueError(error_message)
-    try:
-        return model_cls.model_validate(value)
-    except ValidationError as exc:
-        raise ValueError(error_message) from exc
 
 
 def is_honeybee_model_target(value: Any) -> bool:
-    """Return whether a value is a Honeybee model typed target."""
-    return _matches_model(HoneybeeModelTarget, value)
+    return HoneybeeModelTarget.matches(value)
 
 
 def is_honeybee_object_target(value: Any) -> bool:
-    """Return whether a value is a Honeybee object typed target."""
-    return _matches_model(HoneybeeObjectTarget, value)
+    return HoneybeeObjectTarget.matches(value)
 
 
 def normalize_honeybee_model_target(value: Any) -> dict[str, Any]:
-    """Validate and normalize a formal Honeybee model target."""
-    parsed = _validate_dict_model(
-        HoneybeeModelTarget,
-        value,
-        "Honeybee model target must be a dict with target_type "
-        "'honeybee_model' and a non-empty id.",
-    )
-    target = parsed.model_dump()
-    target["domain"] = "honeybee"
-    target["model_identifier"] = parsed.id
-    return target
+    return HoneybeeModelTarget.normalize(value, "honeybee")
 
 
 def normalize_honeybee_object_target(value: Any) -> dict[str, Any]:
-    """Validate a formal Honeybee object target."""
-    parsed = _validate_dict_model(
-        HoneybeeObjectTarget,
-        value,
-        "Expected a Honeybee object typed target dict with target_type "
-        "'honeybee_object'. Pass only matches[0].target or a write tool result target.",
+    target = HoneybeeObjectTarget.parse(
+        value, "Expected a Honeybee object typed target dict with target_type 'honeybee_object'. Pass only matches[0].target or a write tool result target."
     )
-    return parsed.model_dump()
+    return target
 
 
 def normalize_honeybee_target(value: Any) -> dict[str, Any]:
@@ -118,14 +69,4 @@ def make_honeybee_object_target(
         "object_identifier": parsed.object_identifier,
         "identifier": parsed.object_identifier,
         "parent": parent or {},
-    }
-
-
-def object_summary(target: dict[str, Any], object_dict: dict[str, Any]) -> dict[str, Any]:
-    """Build a compact Honeybee object summary."""
-    return {
-        "target": target,
-        "identifier": object_dict.get("identifier"),
-        "display_name": object_dict.get("display_name"),
-        "type": object_dict.get("type"),
     }

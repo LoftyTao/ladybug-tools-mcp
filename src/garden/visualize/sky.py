@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +36,7 @@ from garden.paths import slugify_name, to_posix_relative
 from garden.radiance.sky import SKY_MATRIX_TARGET_TYPE
 from garden.run_energy.config import WEATHER_TARGET_TYPE
 from garden.visualize.artifacts import coerce_legend_parameter, save_visualization_set
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 PROJECTIONS = {
     "orthographic": "Orthographic",
@@ -341,25 +339,23 @@ def _compute_sky_intersection(
     vectors: tuple[Any, ...] | list[Any],
     context_geometry: list[Any],
 ) -> Any:
+    from garden.solar_studies import _radiance_cwd_guard
+
     if sky_matrix.north != 0:
         na = math.radians(sky_matrix.north)
         normals = [v.rotate_xy(na) for v in vectors]
     else:
         normals = list(vectors)
     points = [center] * len(normals)
-    saved_cwd = os.getcwd()
-    try:
-        with tempfile.TemporaryDirectory() as sim_dir:
-            return sky_intersection_matrix(
-                sky_matrix,
-                points,
-                normals,
-                context_geometry,
-                numericalize=False,
-                sim_folder=sim_dir,
-            )
-    finally:
-        os.chdir(saved_cwd)
+    with _radiance_cwd_guard() as sim_dir:
+        return sky_intersection_matrix(
+            sky_matrix,
+            points,
+            normals,
+            context_geometry,
+            numericalize=False,
+            sim_folder=str(sim_dir),
+        )
 
 
 def _set_visualization_set_name(vis_set: Any, name: str) -> str:

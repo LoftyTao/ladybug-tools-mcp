@@ -128,7 +128,7 @@ impl McpViewerBackend for WgpuMcpBackend {
 
     fn set_view_state(&mut self, opts: &McpCaptureOptions) -> Result<Value, String> {
         if let Some(ref raw_color_by) = opts.color_by {
-            self.render_state.color_by = parse_color_by(raw_color_by)?;
+            self.render_state.color_by = ColorBy::parse(raw_color_by)?;
         }
         if let Some(z) = opts.section_z {
             self.render_state.section = Some(SectionSpec {
@@ -185,34 +185,9 @@ pub fn run_default_mcp_stdio(initial_hbjson: Option<&Path>) -> Result<(), String
         .map_err(|err| format!("MCP stdio I/O failed: {err}"))
 }
 
-fn parse_color_by(raw: &str) -> Result<ColorBy, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "type" => Ok(ColorBy::Type),
-        "boundary_condition" | "bc" => Ok(ColorBy::BoundaryCondition),
-        "story" => Ok(ColorBy::Story),
-        "zone" => Ok(ColorBy::Zone),
-        "program_type" | "program" => Ok(ColorBy::ProgramType),
-        "construction_set" | "construction" => Ok(ColorBy::ConstructionSet),
-        "hvac" => Ok(ColorBy::Hvac),
-        other => Err(format!("Unsupported color_by mode: {other:?}")),
-    }
-}
-
 fn parse_camera_spec(val: &Value) -> Result<CameraSpec, String> {
     if let Some(s) = val.as_str() {
-        let preset = match s.trim().to_ascii_lowercase().as_str() {
-            "keep" => CameraPreset::Keep,
-            "fit" => CameraPreset::Fit,
-            "fit_highlights" => CameraPreset::FitHighlights,
-            "axon" | "ne" | "nw" | "se" | "sw" => CameraPreset::Axon,
-            "top" => CameraPreset::Top,
-            "north" | "back" => CameraPreset::North,
-            "south" | "front" => CameraPreset::South,
-            "east" | "right" => CameraPreset::East,
-            "west" | "left" => CameraPreset::West,
-            other => return Err(format!("Unsupported camera preset: {other:?}")),
-        };
-        return Ok(CameraSpec::Preset(preset));
+        return CameraPreset::parse(s).map(CameraSpec::Preset);
     }
     serde_json::from_value::<CameraPose>(val.clone())
         .map(CameraSpec::Pose)

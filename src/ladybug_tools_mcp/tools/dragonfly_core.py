@@ -5,68 +5,14 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
-from pydantic import Field
+from pydantic import ConfigDict, Field, create_model
 
 from garden.dragonfly_core._schemas import (
+    DragonflyApplyPropertiesInput,
     validate_df_apply_properties_inputs,
-    validate_dragonfly_batch_item,
 )
-from garden.dragonfly_core.conversion import (
-    dragonfly_model_to_honeybee,
-    honeybee_model_to_dragonfly,
-)
-from garden.dragonfly_core.creation import (
-    create_dragonfly_building,
-    create_dragonfly_building_from_all_story_geometry,
-    create_dragonfly_building_from_footprint,
-    create_dragonfly_context_shade,
-    create_dragonfly_model,
-    create_dragonfly_room2d,
-    create_dragonfly_story,
-)
-from garden.dragonfly_core.display import (
-    dragonfly_model_envelope_edges_to_visualization_set,
-    dragonfly_model_to_visualization_set,
-    dragonfly_models_to_comparison_visualization_set,
-    dragonfly_opening_projection_to_visualization_set,
-    dragonfly_room2d_attribute_to_visualization_set,
-    dragonfly_targets_to_visualization_set,
-)
-from garden.dragonfly_core.editing import (
-    add_dragonfly_stories_to_building,
-    edit_dragonfly_object,
-    remove_dragonfly_objects,
-)
-from garden.dragonfly_core.envelope_parameters import (
-    apply_dragonfly_clerestory_parameter,
-    apply_dragonfly_shading_parameter,
-    apply_dragonfly_skylight_parameter,
-    apply_dragonfly_wall_properties,
-    apply_dragonfly_window_parameter,
-    create_dragonfly_shading_parameter,
-    create_dragonfly_skylight_parameter,
-    create_dragonfly_window_parameter,
-)
-from garden.dragonfly_core.geometry import process_dragonfly_geometry
-from garden.dragonfly_core.model_files import (
-    export_dragonfly_model_file,
-    import_dragonfly_model_file,
-)
-from garden.dragonfly_core.model_io import (
-    get_dragonfly_model_summary,
-    validate_dragonfly_model,
-)
-from garden.dragonfly_core.properties import (
-    apply_dragonfly_energy_properties,
-    apply_dragonfly_radiance_properties,
-    get_dragonfly_properties_summary,
-)
-from garden.dragonfly_core.queries import (
-    get_dragonfly_geometry_properties,
-    list_dragonfly_room2d_attributes,
-    query_dragonfly_room2ds_by_attribute,
-)
-from garden.dragonfly_core.search import search_dragonfly_model_objects
+from ladybug_tools_mcp.effects import LOCAL_MODIFY, LOCAL_WRITE, READ_ONLY
+from ladybug_tools_mcp.parameters import register_flat_tool
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     BuildingModelTargetRef,
@@ -77,7 +23,6 @@ from ladybug_tools_mcp.contracts import (
     dump_input,
     dump_target,
     dump_targets,
-    make_report,
     validate_output,
 )
 
@@ -88,54 +33,522 @@ def _strip_object_dict(result: dict[str, Any], return_object_dict: bool) -> dict
     return result
 
 
-def _create_batch_objects(
-    *,
-    garden_root: str,
-    object_type: Literal["room2d", "context_shade"],
-    items: list[dict[str, Any]],
-    model_target: dict[str, Any] | None,
-    return_object_dict: bool,
-) -> dict[str, Any]:
-    if not items:
-        raise ValueError("items must contain at least one object definition.")
-    creator = create_dragonfly_room2d if object_type == "room2d" else create_dragonfly_context_shade
-    current_model_target = model_target
-    results: list[dict[str, Any]] = []
-    targets: list[dict[str, Any]] = []
+_DF_APPLY_EXTRA_FIELDS: dict[str, tuple[Any, Any]] = {
+    "garden_root": (str, ...),
+    "property_domain": (
+        Literal["energy", "radiance", "window", "shading", "skylight", "clerestory", "wall"],
+        ...,
+    ),
+    "host_target": (dict[str, Any] | None, None),
+    "model_target": (dict[str, Any] | None, None),
+    "program_type": (Any, None),
+    "construction_set": (Any, None),
+    "hvac": (Any, None),
+    "shw": (Any, None),
+    "remove_existing_fans": (bool, False),
+    "remove_existing_process_loads": (bool, False),
+    "ceiling_plenum_construction": (Any, None),
+    "floor_plenum_construction": (Any, None),
+    "construction": (Any, None),
+    "transmittance_schedule": (Any, None),
+    "modifier_set": (Any, None),
+    "modifier": (Any, None),
+    "wall_offset": (float, 0),
+    "punched_geometry": (bool, False),
+    "include_mesh": (bool, True),
+    "remove_existing_grid_parameters": (bool, False),
+    "rect_split": (bool, True),
+    "angle": (float, 0),
+    "offset": (float, 0),
+    "flip_start_side": (bool, False),
+}
 
-    for index, raw_item in enumerate(items):
-        try:
-            validated_item = validate_dragonfly_batch_item(object_type, raw_item)
-        except ValueError as exc:
-            raise ValueError(f"items[{index}]: {exc}") from exc
-        item_model_target = dump_target(validated_item.pop("model_target", current_model_target))
-        kwargs: dict[str, Any] = {
-            "garden_root": garden_root,
-            "model_target": item_model_target,
-            **validated_item,
-        }
-        created = creator(**kwargs)
-        _strip_object_dict(created, return_object_dict)
-        if isinstance(created.get("model_target"), dict):
-            current_model_target = created["model_target"]
-        results.append(created)
-        if isinstance(created.get("target"), dict):
-            targets.append(created["target"])
+_DF_APPLY_FIELD_DESCRIPTIONS: tuple[tuple[str, str], ...] = (
+    ("garden_root", "Garden root path."),
+    ("property_domain", "Property domain."),
+    ("host_target", "Target object."),
+    ("host_type", "Host scope."),
+    ("model_target", "Model target."),
+    ("program_type_identifier", "ProgramType ID."),
+    ("construction_set_identifier", "ConstructionSet ID."),
+    ("program_type", "ProgramType."),
+    ("construction_set", "ConstructionSet."),
+    ("hvac", "HVAC."),
+    ("shw", "SHW."),
+    ("person_count", "Occupants."),
+    ("lighting_watts", "Lighting W."),
+    ("electric_equipment_watts", "Electric W."),
+    ("gas_equipment_watts", "Gas W."),
+    ("hot_water_flow", "SHW flow."),
+    ("infiltration_ach", "Infil. ACH."),
+    ("daylighting_control", "Daylight ctrl."),
+    ("daylight_center", "Daylight pt."),
+    ("window_vent_control", "Vent ctrl."),
+    ("window_vent_opening", "Vent open."),
+    ("fans", "Vent fans list."),
+    ("remove_existing_fans", "Clear fans."),
+    ("process_loads", "Process loads list."),
+    ("remove_existing_process_loads", "Clear loads."),
+    ("diversify", "Diversify."),
+    ("ceiling_plenum_construction", "Ceiling plenum."),
+    ("floor_plenum_construction", "Floor plenum."),
+    ("construction", "Construction."),
+    ("transmittance_schedule", "Schedule."),
+    ("modifier_set_identifier", "ModifierSet ID."),
+    ("modifier_set", "ModifierSet."),
+    ("modifier", "Modifier."),
+    ("grid_parameter_type", "Grid type."),
+    ("grid_dimension", "Grid size."),
+    ("grid_offset", "Grid offset."),
+    ("wall_offset", "Wall inset."),
+    ("face_type", "Face type."),
+    ("aperture_type", "Aperture type."),
+    ("punched_geometry", "Punched."),
+    ("dir_count", "Dirs."),
+    ("start_vector", "Start vec."),
+    ("mesh_radius", "Mesh rad."),
+    ("include_mesh", "Mesh."),
+    ("remove_existing_grid_parameters", "Clear grids."),
+    ("window_parameter", "WindowParam."),
+    ("shading_parameter", "ShadingParam."),
+    ("skylight_parameter", "SkylightParam."),
+    ("clerestory_parameter", "ClerestoryParam."),
+    ("parameter_type", "Param type."),
+    ("application_scope", "Apply scope."),
+    ("segment_index", "Seg idx."),
+    ("window_ratio", "Win ratio."),
+    ("rect_split", "Rect split."),
+    ("window_height", "Win height."),
+    ("sill_height", "Sill height."),
+    ("horizontal_separation", "Horiz gap."),
+    ("vertical_separation", "Vert gap."),
+    ("width", "Width."),
+    ("height", "Win height."),
+    ("window_area", "Win area."),
+    ("window_width", "Win width."),
+    ("origins", "Origins."),
+    ("widths", "Widths."),
+    ("heights", "Heights."),
+    ("polygons", "Polygons."),
+    ("are_doors", "Are doors."),
+    ("depth", "Depth."),
+    ("angle", "Angle deg."),
+    ("distance", "Distance."),
+    ("louver_count", "Louvers."),
+    ("offset", "Offset."),
+    ("contour_vector", "Contour vec."),
+    ("flip_start_side", "Flip start."),
+    ("skylight_area", "Sky area."),
+    ("skylight_ratio", "Sky ratio."),
+    ("spacing", "Spacing."),
+    ("story_identifier", "Story ID."),
+    ("air_boundary", "Air bnd."),
+    ("air_boundaries", "Air bnds."),
+    ("boundary_condition", "Boundary cond."),
+    ("guide_lines", "Guide lines."),
+    ("room_identifiers", "Room IDs."),
+    ("wall_modifiers", "Wall mods."),
+    ("tolerance", "Tolerance."),
+)
 
-    return {
-        "results": results,
-        "targets": targets,
-        "model_target": current_model_target,
-        "summary_view": {
-            "object_type": object_type,
-            "created_count": len(results),
-            "targets": targets,
-        },
-        "report": make_report(
-            status="ok",
-            message=f"Created {len(results)} Dragonfly {object_type} objects.",
+
+def _build_df_apply_properties_args_model():
+    fields: dict[str, tuple[Any, Any]] = {}
+    schema_fields = DragonflyApplyPropertiesInput.model_fields
+    for field_name, description in _DF_APPLY_FIELD_DESCRIPTIONS:
+        if field_name in schema_fields:
+            schema_field = schema_fields[field_name]
+            fields[field_name] = (
+                schema_field.rebuild_annotation(),
+                Field(default=schema_field.default, description=description),
+            )
+        else:
+            annotation, default = _DF_APPLY_EXTRA_FIELDS[field_name]
+            fields[field_name] = (
+                annotation,
+                Field(default=default, description=description),
+            )
+    return create_model(
+        "DFApplyPropertiesArgs",
+        __config__=ConfigDict(extra="forbid"),
+        **fields,
+    )
+
+
+DFApplyPropertiesArgs = _build_df_apply_properties_args_model()
+
+
+def _run_df_apply_properties(raw_args: dict[str, Any]) -> MutationResultModel:
+    garden_root = raw_args["garden_root"]
+    property_domain = raw_args["property_domain"]
+    dumped_host_target = dump_target(raw_args["host_target"])
+    dumped_model_target = dump_target(raw_args["model_target"])
+    dumped_daylighting_control = dump_input(raw_args["daylighting_control"])
+    dumped_daylight_center = dump_input(raw_args["daylight_center"])
+    dumped_window_vent_control = dump_input(raw_args["window_vent_control"])
+    dumped_window_vent_opening = dump_input(raw_args["window_vent_opening"])
+    dumped_fans = dump_input(raw_args["fans"])
+    dumped_process_loads = dump_input(raw_args["process_loads"])
+    dumped_diversify = dump_input(raw_args["diversify"])
+    dumped_window_param = dump_input(raw_args["window_parameter"])
+    dumped_shading_param = dump_input(raw_args["shading_parameter"])
+    dumped_skylight_param = dump_input(raw_args["skylight_parameter"])
+    dumped_clerestory_param = dump_input(raw_args["clerestory_parameter"])
+    dumped_boundary_condition = dump_input(raw_args["boundary_condition"])
+    dumped_wall_modifiers = dump_input(raw_args["wall_modifiers"])
+
+    validated = validate_df_apply_properties_inputs(
+        host_type=raw_args["host_type"],
+        program_type_identifier=raw_args["program_type_identifier"],
+        construction_set_identifier=raw_args["construction_set_identifier"],
+        person_count=raw_args["person_count"],
+        lighting_watts=raw_args["lighting_watts"],
+        electric_equipment_watts=raw_args["electric_equipment_watts"],
+        gas_equipment_watts=raw_args["gas_equipment_watts"],
+        hot_water_flow=raw_args["hot_water_flow"],
+        infiltration_ach=raw_args["infiltration_ach"],
+        daylighting_control=dumped_daylighting_control,
+        daylight_center=dumped_daylight_center,
+        window_vent_control=dumped_window_vent_control,
+        window_vent_opening=dumped_window_vent_opening,
+        fans=dumped_fans,
+        process_loads=dumped_process_loads,
+        diversify=dumped_diversify,
+        modifier_set_identifier=raw_args["modifier_set_identifier"],
+        grid_parameter_type=raw_args["grid_parameter_type"],
+        grid_dimension=raw_args["grid_dimension"],
+        grid_offset=raw_args["grid_offset"],
+        face_type=raw_args["face_type"],
+        aperture_type=raw_args["aperture_type"],
+        dir_count=raw_args["dir_count"],
+        start_vector=raw_args["start_vector"],
+        mesh_radius=raw_args["mesh_radius"],
+        window_parameter=dumped_window_param,
+        shading_parameter=dumped_shading_param,
+        skylight_parameter=dumped_skylight_param,
+        clerestory_parameter=dumped_clerestory_param,
+        parameter_type=raw_args["parameter_type"],
+        application_scope=raw_args["application_scope"],
+        segment_index=raw_args["segment_index"],
+        window_ratio=raw_args["window_ratio"],
+        window_height=raw_args["window_height"],
+        sill_height=raw_args["sill_height"],
+        horizontal_separation=raw_args["horizontal_separation"],
+        vertical_separation=raw_args["vertical_separation"],
+        width=raw_args["width"],
+        height=raw_args["height"],
+        window_area=raw_args["window_area"],
+        window_width=raw_args["window_width"],
+        origins=raw_args["origins"],
+        widths=raw_args["widths"],
+        heights=raw_args["heights"],
+        polygons=raw_args["polygons"],
+        are_doors=raw_args["are_doors"],
+        depth=raw_args["depth"],
+        distance=raw_args["distance"],
+        louver_count=raw_args["louver_count"],
+        contour_vector=raw_args["contour_vector"],
+        skylight_area=raw_args["skylight_area"],
+        skylight_ratio=raw_args["skylight_ratio"],
+        spacing=raw_args["spacing"],
+        story_identifier=raw_args["story_identifier"],
+        air_boundary=raw_args["air_boundary"],
+        air_boundaries=raw_args["air_boundaries"],
+        boundary_condition=dumped_boundary_condition,
+        guide_lines=raw_args["guide_lines"],
+        room_identifiers=raw_args["room_identifiers"],
+        wall_modifiers=dumped_wall_modifiers,
+        tolerance=raw_args["tolerance"],
+    )
+    host_type = validated["host_type"]
+    application_scope = validated["application_scope"]
+    face_type = validated["face_type"]
+    aperture_type = validated["aperture_type"]
+    dir_count = validated["dir_count"]
+    vertical_separation = validated["vertical_separation"]
+    tolerance = validated["tolerance"]
+
+    if property_domain == "energy":
+        if dumped_host_target is None and host_type != "model":
+            raise ValueError(
+                "host_target is required for property_domain='energy' (or set host_type='model')."
+            )
+        from garden.dragonfly_core.properties import apply_dragonfly_energy_properties
+
+        return validate_output(
+            MutationResultModel,
+            apply_dragonfly_energy_properties(
+                garden_root=garden_root,
+                host_target=dumped_host_target,
+                model_target=dumped_model_target,
+                program_type_identifier=raw_args["program_type_identifier"],
+                construction_set_identifier=raw_args["construction_set_identifier"],
+                program_type=dump_input(raw_args["program_type"]),
+                construction_set=dump_input(raw_args["construction_set"]),
+                hvac=dump_input(raw_args["hvac"]),
+                shw=dump_input(raw_args["shw"]),
+                person_count=raw_args["person_count"],
+                lighting_watts=raw_args["lighting_watts"],
+                electric_equipment_watts=raw_args["electric_equipment_watts"],
+                gas_equipment_watts=raw_args["gas_equipment_watts"],
+                hot_water_flow=raw_args["hot_water_flow"],
+                infiltration_ach=raw_args["infiltration_ach"],
+                daylighting_control=dumped_daylighting_control,
+                daylight_center=dumped_daylight_center,
+                window_vent_control=dumped_window_vent_control,
+                window_vent_opening=dumped_window_vent_opening,
+                fans=dumped_fans,
+                remove_existing_fans=raw_args["remove_existing_fans"],
+                process_loads=dumped_process_loads,
+                remove_existing_process_loads=raw_args["remove_existing_process_loads"],
+                diversify=dumped_diversify,
+                ceiling_plenum_construction=dump_input(raw_args["ceiling_plenum_construction"]),
+                floor_plenum_construction=dump_input(raw_args["floor_plenum_construction"]),
+                construction=dump_input(raw_args["construction"]),
+                transmittance_schedule=dump_input(raw_args["transmittance_schedule"]),
+            ),
+        )
+
+    if property_domain == "radiance":
+        if dumped_host_target is None:
+            raise ValueError("host_target is required for property_domain='radiance'.")
+        from garden.dragonfly_core.properties import apply_dragonfly_radiance_properties
+
+        return validate_output(
+            MutationResultModel,
+            apply_dragonfly_radiance_properties(
+                garden_root=garden_root,
+                host_target=dumped_host_target,
+                model_target=dumped_model_target,
+                modifier_set_identifier=raw_args["modifier_set_identifier"],
+                modifier_set=dump_input(raw_args["modifier_set"]),
+                modifier=dump_input(raw_args["modifier"]),
+                grid_parameter_type=raw_args["grid_parameter_type"],
+                grid_dimension=raw_args["grid_dimension"],
+                grid_offset=raw_args["grid_offset"],
+                wall_offset=raw_args["wall_offset"],
+                face_type=face_type,
+                aperture_type=aperture_type,
+                punched_geometry=raw_args["punched_geometry"],
+                dir_count=dir_count,
+                start_vector=raw_args["start_vector"],
+                mesh_radius=raw_args["mesh_radius"],
+                include_mesh=raw_args["include_mesh"],
+                remove_existing_grid_parameters=raw_args["remove_existing_grid_parameters"],
+            ),
+        )
+
+    if property_domain == "window":
+        from garden.dragonfly_core.envelope_parameters import (
+            apply_dragonfly_window_parameter,
+            create_dragonfly_window_parameter,
+        )
+
+        resolved_window = dumped_window_param
+        if resolved_window is None:
+            if raw_args["parameter_type"] is None:
+                raise ValueError(
+                    "Provide window_parameter dict or parameter_type with its fields."
+                )
+            if dumped_host_target is None and host_type is None:
+                return validate_output(
+                    MutationResultModel,
+                    create_dragonfly_window_parameter(
+                        garden_root=garden_root,
+                        parameter_type=raw_args["parameter_type"],
+                        window_ratio=raw_args["window_ratio"],
+                        rect_split=raw_args["rect_split"],
+                        window_height=raw_args["window_height"],
+                        sill_height=raw_args["sill_height"],
+                        horizontal_separation=raw_args["horizontal_separation"],
+                        vertical_separation=vertical_separation,
+                        width=raw_args["width"],
+                        height=raw_args["height"],
+                        window_area=raw_args["window_area"],
+                        window_width=raw_args["window_width"],
+                        origins=raw_args["origins"],
+                        widths=raw_args["widths"],
+                        heights=raw_args["heights"],
+                        polygons=raw_args["polygons"],
+                        are_doors=raw_args["are_doors"],
+                    ),
+                )
+            resolved_window = {
+                k: v
+                for k, v in {
+                    "parameter_type": raw_args["parameter_type"],
+                    "window_ratio": raw_args["window_ratio"],
+                    "rect_split": raw_args["rect_split"],
+                    "window_height": raw_args["window_height"],
+                    "sill_height": raw_args["sill_height"],
+                    "horizontal_separation": raw_args["horizontal_separation"],
+                    "vertical_separation": vertical_separation,
+                    "width": raw_args["width"],
+                    "height": raw_args["height"],
+                    "window_area": raw_args["window_area"],
+                    "window_width": raw_args["window_width"],
+                    "origins": raw_args["origins"],
+                    "widths": raw_args["widths"],
+                    "heights": raw_args["heights"],
+                    "polygons": raw_args["polygons"],
+                    "are_doors": raw_args["are_doors"],
+                }.items()
+                if v is not None
+            }
+        return validate_output(
+            MutationResultModel,
+            apply_dragonfly_window_parameter(
+                garden_root=garden_root,
+                window_parameter=resolved_window,
+                host_type=host_type,
+                host_target=dumped_host_target,
+                model_target=dumped_model_target,
+                application_scope=application_scope,
+                segment_index=raw_args["segment_index"],
+            ),
+        )
+
+    if property_domain == "shading":
+        from garden.dragonfly_core.envelope_parameters import (
+            apply_dragonfly_shading_parameter,
+            create_dragonfly_shading_parameter,
+        )
+
+        resolved_shading = dumped_shading_param
+        if resolved_shading is None:
+            if raw_args["parameter_type"] is None or raw_args["depth"] is None:
+                raise ValueError(
+                    "Provide shading_parameter dict or both parameter_type and depth."
+                )
+            if dumped_host_target is None and host_type is None:
+                return validate_output(
+                    MutationResultModel,
+                    create_dragonfly_shading_parameter(
+                        garden_root=garden_root,
+                        parameter_type=raw_args["parameter_type"],
+                        depth=raw_args["depth"],
+                        angle=raw_args["angle"],
+                        distance=raw_args["distance"],
+                        louver_count=raw_args["louver_count"],
+                        offset=raw_args["offset"],
+                        contour_vector=raw_args["contour_vector"],
+                        flip_start_side=raw_args["flip_start_side"],
+                    ),
+                )
+            resolved_shading = {
+                k: v
+                for k, v in {
+                    "parameter_type": raw_args["parameter_type"],
+                    "depth": raw_args["depth"],
+                    "angle": raw_args["angle"],
+                    "distance": raw_args["distance"],
+                    "louver_count": raw_args["louver_count"],
+                    "offset": raw_args["offset"],
+                    "contour_vector": raw_args["contour_vector"],
+                    "flip_start_side": raw_args["flip_start_side"],
+                }.items()
+                if v is not None
+            }
+        return validate_output(
+            MutationResultModel,
+            apply_dragonfly_shading_parameter(
+                garden_root=garden_root,
+                shading_parameter=resolved_shading,
+                host_type=host_type,
+                host_target=dumped_host_target,
+                model_target=dumped_model_target,
+                application_scope=application_scope,
+                segment_index=raw_args["segment_index"],
+            ),
+        )
+
+    if property_domain == "skylight":
+        from garden.dragonfly_core.envelope_parameters import (
+            apply_dragonfly_skylight_parameter,
+            create_dragonfly_skylight_parameter,
+        )
+
+        resolved_skylight = dumped_skylight_param
+        if resolved_skylight is None:
+            if raw_args["parameter_type"] is None:
+                raise ValueError(
+                    "Provide skylight_parameter dict or parameter_type with its fields."
+                )
+            if dumped_host_target is None and host_type is None:
+                return validate_output(
+                    MutationResultModel,
+                    create_dragonfly_skylight_parameter(
+                        garden_root=garden_root,
+                        parameter_type=raw_args["parameter_type"],
+                        skylight_area=raw_args["skylight_area"],
+                        skylight_ratio=raw_args["skylight_ratio"],
+                        spacing=raw_args["spacing"],
+                        polygons=raw_args["polygons"],
+                        are_doors=raw_args["are_doors"],
+                    ),
+                )
+            resolved_skylight = {
+                k: v
+                for k, v in {
+                    "parameter_type": raw_args["parameter_type"],
+                    "skylight_area": raw_args["skylight_area"],
+                    "skylight_ratio": raw_args["skylight_ratio"],
+                    "spacing": raw_args["spacing"],
+                    "polygons": raw_args["polygons"],
+                    "are_doors": raw_args["are_doors"],
+                }.items()
+                if v is not None
+            }
+        return validate_output(
+            MutationResultModel,
+            apply_dragonfly_skylight_parameter(
+                garden_root=garden_root,
+                skylight_parameter=resolved_skylight,
+                host_type=host_type,
+                host_target=dumped_host_target,
+                model_target=dumped_model_target,
+            ),
+        )
+
+    if property_domain == "clerestory":
+        if dumped_clerestory_param is None:
+            raise ValueError(
+                "clerestory_parameter dict is required for property_domain='clerestory'."
+            )
+        from garden.dragonfly_core.envelope_parameters import (
+            apply_dragonfly_clerestory_parameter,
+        )
+
+        return validate_output(
+            MutationResultModel,
+            apply_dragonfly_clerestory_parameter(
+                garden_root=garden_root,
+                clerestory_parameter=dumped_clerestory_param,
+                host_target=dumped_host_target,
+                story_identifier=raw_args["story_identifier"],
+                model_target=dumped_model_target,
+            ),
+        )
+
+    from garden.dragonfly_core.envelope_parameters import apply_dragonfly_wall_properties
+
+    return validate_output(
+        MutationResultModel,
+        apply_dragonfly_wall_properties(
+            garden_root=garden_root,
+            host_target=dumped_host_target,
+            host_type=host_type,
+            model_target=dumped_model_target,
+            segment_index=raw_args["segment_index"],
+            air_boundary=raw_args["air_boundary"],
+            air_boundaries=raw_args["air_boundaries"],
+            boundary_condition=dumped_boundary_condition,
+            guide_lines=raw_args["guide_lines"],
+            room_identifiers=raw_args["room_identifiers"],
+            wall_modifiers=dumped_wall_modifiers,
+            tolerance=tolerance,
         ),
-    }
+    )
 
 
 def register(mcp: FastMCP) -> None:
@@ -143,6 +556,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Model",
+        annotations=LOCAL_WRITE,
         tags={"dragonfly", "author", "model", "garden", "target"},
         timeout=30,
     )
@@ -205,6 +619,8 @@ def register(mcp: FastMCP) -> None:
         resolved_units = units
         if resolved_units is None:
             resolved_units = "Feet" if unit_system == "Imperial" else "Meters"
+        from garden.dragonfly_core.creation import create_dragonfly_model
+
         return validate_output(
             MutationResultModel,
             create_dragonfly_model(
@@ -224,6 +640,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Create_Objects",
+        annotations=LOCAL_WRITE,
         tags={"dragonfly", "author", "room2d", "story", "building", "context-shade", "target"},
         timeout=30,
     )
@@ -424,9 +841,11 @@ def register(mcp: FastMCP) -> None:
                 raise ValueError(
                     "items batch creation is only supported for object_type 'room2d' or 'context_shade'."
                 )
+            from garden.dragonfly_core.creation import create_dragonfly_objects
+
             return validate_output(
                 MutationResultModel,
-                _create_batch_objects(
+                create_dragonfly_objects(
                     garden_root=garden_root,
                     object_type=object_type,
                     items=dump_input(items),
@@ -438,6 +857,8 @@ def register(mcp: FastMCP) -> None:
         if object_type == "room2d":
             if not identifier:
                 raise ValueError("identifier is required for object_type='room2d'.")
+            from garden.dragonfly_core.creation import create_dragonfly_room2d
+
             result = create_dragonfly_room2d(
                 garden_root=garden_root,
                 identifier=identifier,
@@ -459,6 +880,8 @@ def register(mcp: FastMCP) -> None:
             return validate_output(MutationResultModel, _strip_object_dict(result, return_object_dict))
 
         if object_type == "story":
+            from garden.dragonfly_core.creation import create_dragonfly_story
+
             return validate_output(
                 MutationResultModel,
                 create_dragonfly_story(
@@ -475,6 +898,8 @@ def register(mcp: FastMCP) -> None:
             )
 
         if object_type == "building":
+            from garden.dragonfly_core.creation import create_dragonfly_building
+
             result = create_dragonfly_building(
                 garden_root=garden_root,
                 story_targets=dumped_story_targets,
@@ -499,6 +924,10 @@ def register(mcp: FastMCP) -> None:
                 raise ValueError(
                     "footprints and floor_to_floor_heights are required for object_type='building_from_footprint'."
                 )
+            from garden.dragonfly_core.creation import (
+                create_dragonfly_building_from_footprint,
+            )
+
             return validate_output(
                 MutationResultModel,
                 create_dragonfly_building_from_footprint(
@@ -526,6 +955,10 @@ def register(mcp: FastMCP) -> None:
                     "all_story_geometry and floor_to_floor_heights are required for "
                     "object_type='building_from_all_story_geometry'."
                 )
+            from garden.dragonfly_core.creation import (
+                create_dragonfly_building_from_all_story_geometry,
+            )
+
             return validate_output(
                 MutationResultModel,
                 create_dragonfly_building_from_all_story_geometry(
@@ -546,6 +979,8 @@ def register(mcp: FastMCP) -> None:
         if object_type == "context_shade":
             if not identifier:
                 raise ValueError("identifier is required for object_type='context_shade'.")
+            from garden.dragonfly_core.creation import create_dragonfly_context_shade
+
             result = create_dragonfly_context_shade(
                 garden_root=garden_root,
                 identifier=identifier,
@@ -570,6 +1005,8 @@ def register(mcp: FastMCP) -> None:
             raise ValueError(
                 "building_identifier (or identifier) is required for object_type='add_stories_to_building'."
             )
+        from garden.dragonfly_core.editing import add_dragonfly_stories_to_building
+
         return validate_output(
             MutationResultModel,
             add_dragonfly_stories_to_building(
@@ -584,6 +1021,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Edit_Object",
+        annotations=LOCAL_MODIFY,
         tags={"dragonfly", "edit", "model", "building", "story", "room2d", "target"},
         timeout=30,
     )
@@ -690,6 +1128,8 @@ def register(mcp: FastMCP) -> None:
         ] = 0,
     ) -> MutationResultModel:
         """Edit properties of a Dragonfly Model, Building, Story, or Room2D."""
+        from garden.dragonfly_core.editing import edit_dragonfly_object
+
         return validate_output(
             MutationResultModel,
             edit_dragonfly_object(
@@ -723,6 +1163,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Remove_Objects",
+        annotations=LOCAL_MODIFY,
         tags={"dragonfly", "edit", "remove", "building", "story", "room2d", "context-shade", "target"},
         timeout=30,
     )
@@ -769,6 +1210,8 @@ def register(mcp: FastMCP) -> None:
         ] = None,
     ) -> MutationResultModel:
         """Remove Buildings, Stories from a Building, Room2Ds, or ContextShades."""
+        from garden.dragonfly_core.editing import remove_dragonfly_objects
+
         return validate_output(
             MutationResultModel,
             remove_dragonfly_objects(
@@ -787,6 +1230,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Process_Geometry",
+        annotations=LOCAL_MODIFY,
         tags={"dragonfly", "geometry", "align", "clean", "intersect", "adjacency", "target"},
         timeout=45,
     )
@@ -965,6 +1409,8 @@ def register(mcp: FastMCP) -> None:
         ] = None,
     ) -> MutationResultModel:
         """Run Room2D/Story/Building/Model geometry processing, transforms, or model merge."""
+        from garden.dragonfly_core.geometry import process_dragonfly_geometry
+
         return validate_output(
             MutationResultModel,
             process_dragonfly_geometry(
@@ -1010,701 +1456,20 @@ def register(mcp: FastMCP) -> None:
             ),
         )
 
-    @mcp.tool(
+    register_flat_tool(
+        mcp,
+        args_model=DFApplyPropertiesArgs,
+        handler=_run_df_apply_properties,
         name="DF_Apply_Properties",
+        annotations=LOCAL_MODIFY,
+        description="Apply Energy, Radiance, Window, Shading, Skylight, Clerestory, or Wall properties.",
         tags={"dragonfly", "properties", "energy", "radiance", "window", "shading", "target"},
         timeout=30,
     )
-    def DF_Apply_Properties(
-        garden_root: Annotated[
-            str,
-            Field(description="Garden root path."),
-        ],
-        property_domain: Annotated[
-            Literal["energy", "radiance", "window", "shading", "skylight", "clerestory", "wall"],
-            Field(description="Property domain."),
-        ],
-        host_target: Annotated[
-            BuildingObjectTargetRef | None,
-            Field(description="Target object."),
-        ] = None,
-        host_type: Annotated[
-            Any,
-            Field(description="Host scope."),
-        ] = None,
-        model_target: Annotated[
-            BuildingModelTargetRef | None,
-            Field(description="Model target."),
-        ] = None,
-        # Energy properties
-        program_type_identifier: Annotated[
-            Any,
-            Field(description="ProgramType ID."),
-        ] = None,
-        construction_set_identifier: Annotated[
-            Any,
-            Field(description="ConstructionSet ID."),
-        ] = None,
-        program_type: Annotated[
-            Any,
-            Field(description="ProgramType."),
-        ] = None,
-        construction_set: Annotated[
-            Any,
-            Field(description="ConstructionSet."),
-        ] = None,
-        hvac: Annotated[
-            Any,
-            Field(description="HVAC."),
-        ] = None,
-        shw: Annotated[
-            Any,
-            Field(description="SHW."),
-        ] = None,
-        person_count: Annotated[
-            Any,
-            Field(description="Occupants."),
-        ] = None,
-        lighting_watts: Annotated[
-            Any,
-            Field(description="Lighting W."),
-        ] = None,
-        electric_equipment_watts: Annotated[
-            Any,
-            Field(description="Electric W."),
-        ] = None,
-        gas_equipment_watts: Annotated[
-            Any,
-            Field(description="Gas W."),
-        ] = None,
-        hot_water_flow: Annotated[
-            Any,
-            Field(description="SHW flow."),
-        ] = None,
-        infiltration_ach: Annotated[
-            Any,
-            Field(description="Infil. ACH."),
-        ] = None,
-        daylighting_control: Annotated[
-            Any,
-            Field(description="Daylight ctrl."),
-        ] = None,
-        daylight_center: Annotated[
-            Any,
-            Field(description="Daylight pt."),
-        ] = None,
-        window_vent_control: Annotated[
-            Any,
-            Field(description="Vent ctrl."),
-        ] = None,
-        window_vent_opening: Annotated[
-            Any,
-            Field(description="Vent open."),
-        ] = None,
-        fans: Annotated[
-            Any,
-            Field(description="Vent fans list."),
-        ] = None,
-        remove_existing_fans: Annotated[
-            bool,
-            Field(description="Clear fans."),
-        ] = False,
-        process_loads: Annotated[
-            Any,
-            Field(description="Process loads list."),
-        ] = None,
-        remove_existing_process_loads: Annotated[
-            bool,
-            Field(description="Clear loads."),
-        ] = False,
-        diversify: Annotated[
-            Any,
-            Field(description="Diversify."),
-        ] = None,
-        ceiling_plenum_construction: Annotated[
-            Any,
-            Field(description="Ceiling plenum."),
-        ] = None,
-        floor_plenum_construction: Annotated[
-            Any,
-            Field(description="Floor plenum."),
-        ] = None,
-        construction: Annotated[
-            Any,
-            Field(description="Construction."),
-        ] = None,
-        transmittance_schedule: Annotated[
-            Any,
-            Field(description="Schedule."),
-        ] = None,
-        # Radiance properties
-        modifier_set_identifier: Annotated[
-            Any,
-            Field(description="ModifierSet ID."),
-        ] = None,
-        modifier_set: Annotated[
-            Any,
-            Field(description="ModifierSet."),
-        ] = None,
-        modifier: Annotated[
-            Any,
-            Field(description="Modifier."),
-        ] = None,
-        grid_parameter_type: Annotated[
-            Any,
-            Field(description="Grid type."),
-        ] = None,
-        grid_dimension: Annotated[
-            Any,
-            Field(description="Grid size."),
-        ] = None,
-        grid_offset: Annotated[
-            Any,
-            Field(description="Grid offset."),
-        ] = None,
-        wall_offset: Annotated[
-            float,
-            Field(description="Wall inset."),
-        ] = 0,
-        face_type: Annotated[
-            str,
-            Field(description="Face type."),
-        ] = "Wall",
-        aperture_type: Annotated[
-            str,
-            Field(description="Aperture type."),
-        ] = "All",
-        punched_geometry: Annotated[
-            bool,
-            Field(description="Punched."),
-        ] = False,
-        dir_count: Annotated[
-            int,
-            Field(description="Dirs."),
-        ] = 8,
-        start_vector: Annotated[
-            Any,
-            Field(description="Start vec."),
-        ] = None,
-        mesh_radius: Annotated[
-            Any,
-            Field(description="Mesh rad."),
-        ] = None,
-        include_mesh: Annotated[
-            bool,
-            Field(description="Mesh."),
-        ] = True,
-        remove_existing_grid_parameters: Annotated[
-            bool,
-            Field(description="Clear grids."),
-        ] = False,
-        # Window / Shading / Skylight / Clerestory / Wall parameters
-        window_parameter: Annotated[
-            Any,
-            Field(description="WindowParam."),
-        ] = None,
-        shading_parameter: Annotated[
-            Any,
-            Field(description="ShadingParam."),
-        ] = None,
-        skylight_parameter: Annotated[
-            Any,
-            Field(description="SkylightParam."),
-        ] = None,
-        clerestory_parameter: Annotated[
-            Any,
-            Field(description="ClerestoryParam."),
-        ] = None,
-        parameter_type: Annotated[
-            Any,
-            Field(description="Param type."),
-        ] = None,
-        application_scope: Annotated[
-            str,
-            Field(description="Apply scope."),
-        ] = "all_outdoor",
-        segment_index: Annotated[
-            Any,
-            Field(description="Seg idx."),
-        ] = None,
-        window_ratio: Annotated[
-            Any,
-            Field(description="Win ratio."),
-        ] = None,
-        rect_split: Annotated[
-            bool,
-            Field(description="Rect split."),
-        ] = True,
-        window_height: Annotated[
-            Any,
-            Field(description="Win height."),
-        ] = None,
-        sill_height: Annotated[
-            Any,
-            Field(description="Sill height."),
-        ] = None,
-        horizontal_separation: Annotated[
-            Any,
-            Field(description="Horiz gap."),
-        ] = None,
-        vertical_separation: Annotated[
-            float,
-            Field(description="Vert gap."),
-        ] = 0,
-        width: Annotated[
-            Any,
-            Field(description="Width."),
-        ] = None,
-        height: Annotated[
-            Any,
-            Field(description="Win height."),
-        ] = None,
-        window_area: Annotated[
-            Any,
-            Field(description="Win area."),
-        ] = None,
-        window_width: Annotated[
-            Any,
-            Field(description="Win width."),
-        ] = None,
-        origins: Annotated[
-            Any,
-            Field(description="Origins."),
-        ] = None,
-        widths: Annotated[
-            Any,
-            Field(description="Widths."),
-        ] = None,
-        heights: Annotated[
-            Any,
-            Field(description="Heights."),
-        ] = None,
-        polygons: Annotated[
-            Any,
-            Field(description="Polygons."),
-        ] = None,
-        are_doors: Annotated[
-            Any,
-            Field(description="Are doors."),
-        ] = None,
-        depth: Annotated[
-            Any,
-            Field(description="Depth."),
-        ] = None,
-        angle: Annotated[
-            float,
-            Field(description="Angle deg."),
-        ] = 0,
-        distance: Annotated[
-            Any,
-            Field(description="Distance."),
-        ] = None,
-        louver_count: Annotated[
-            Any,
-            Field(description="Louvers."),
-        ] = None,
-        offset: Annotated[
-            float,
-            Field(description="Offset."),
-        ] = 0,
-        contour_vector: Annotated[
-            Any,
-            Field(description="Contour vec."),
-        ] = None,
-        flip_start_side: Annotated[
-            bool,
-            Field(description="Flip start."),
-        ] = False,
-        skylight_area: Annotated[
-            Any,
-            Field(description="Sky area."),
-        ] = None,
-        skylight_ratio: Annotated[
-            Any,
-            Field(description="Sky ratio."),
-        ] = None,
-        spacing: Annotated[
-            Any,
-            Field(description="Spacing."),
-        ] = None,
-        story_identifier: Annotated[
-            Any,
-            Field(description="Story ID."),
-        ] = None,
-        air_boundary: Annotated[
-            Any,
-            Field(description="Air bnd."),
-        ] = None,
-        air_boundaries: Annotated[
-            Any,
-            Field(description="Air bnds."),
-        ] = None,
-        boundary_condition: Annotated[
-            Any,
-            Field(description="Boundary cond."),
-        ] = None,
-        guide_lines: Annotated[
-            Any,
-            Field(description="Guide lines."),
-        ] = None,
-        room_identifiers: Annotated[
-            Any,
-            Field(description="Room IDs."),
-        ] = None,
-        wall_modifiers: Annotated[
-            Any,
-            Field(description="Wall mods."),
-        ] = None,
-        tolerance: Annotated[
-            float,
-            Field(description="Tolerance."),
-        ] = 0.01,
-    ) -> MutationResultModel:
-        """Apply Energy, Radiance, Window, Shading, Skylight, Clerestory, or Wall properties."""
-        dumped_host_target = dump_target(host_target)
-        dumped_model_target = dump_target(model_target)
-        dumped_daylighting_control = dump_input(daylighting_control)
-        dumped_daylight_center = dump_input(daylight_center)
-        dumped_window_vent_control = dump_input(window_vent_control)
-        dumped_window_vent_opening = dump_input(window_vent_opening)
-        dumped_fans = dump_input(fans)
-        dumped_process_loads = dump_input(process_loads)
-        dumped_diversify = dump_input(diversify)
-        dumped_window_param = dump_input(window_parameter)
-        dumped_shading_param = dump_input(shading_parameter)
-        dumped_skylight_param = dump_input(skylight_parameter)
-        dumped_clerestory_param = dump_input(clerestory_parameter)
-        dumped_boundary_condition = dump_input(boundary_condition)
-        dumped_wall_modifiers = dump_input(wall_modifiers)
-
-        validated = validate_df_apply_properties_inputs(
-            host_type=host_type,
-            program_type_identifier=program_type_identifier,
-            construction_set_identifier=construction_set_identifier,
-            person_count=person_count,
-            lighting_watts=lighting_watts,
-            electric_equipment_watts=electric_equipment_watts,
-            gas_equipment_watts=gas_equipment_watts,
-            hot_water_flow=hot_water_flow,
-            infiltration_ach=infiltration_ach,
-            daylighting_control=dumped_daylighting_control,
-            daylight_center=dumped_daylight_center,
-            window_vent_control=dumped_window_vent_control,
-            window_vent_opening=dumped_window_vent_opening,
-            fans=dumped_fans,
-            process_loads=dumped_process_loads,
-            diversify=dumped_diversify,
-            modifier_set_identifier=modifier_set_identifier,
-            grid_parameter_type=grid_parameter_type,
-            grid_dimension=grid_dimension,
-            grid_offset=grid_offset,
-            face_type=face_type,
-            aperture_type=aperture_type,
-            dir_count=dir_count,
-            start_vector=start_vector,
-            mesh_radius=mesh_radius,
-            window_parameter=dumped_window_param,
-            shading_parameter=dumped_shading_param,
-            skylight_parameter=dumped_skylight_param,
-            clerestory_parameter=dumped_clerestory_param,
-            parameter_type=parameter_type,
-            application_scope=application_scope,
-            segment_index=segment_index,
-            window_ratio=window_ratio,
-            window_height=window_height,
-            sill_height=sill_height,
-            horizontal_separation=horizontal_separation,
-            vertical_separation=vertical_separation,
-            width=width,
-            height=height,
-            window_area=window_area,
-            window_width=window_width,
-            origins=origins,
-            widths=widths,
-            heights=heights,
-            polygons=polygons,
-            are_doors=are_doors,
-            depth=depth,
-            distance=distance,
-            louver_count=louver_count,
-            contour_vector=contour_vector,
-            skylight_area=skylight_area,
-            skylight_ratio=skylight_ratio,
-            spacing=spacing,
-            story_identifier=story_identifier,
-            air_boundary=air_boundary,
-            air_boundaries=air_boundaries,
-            boundary_condition=dumped_boundary_condition,
-            guide_lines=guide_lines,
-            room_identifiers=room_identifiers,
-            wall_modifiers=dumped_wall_modifiers,
-            tolerance=tolerance,
-        )
-        host_type = validated["host_type"]
-        application_scope = validated["application_scope"]
-        face_type = validated["face_type"]
-        aperture_type = validated["aperture_type"]
-        dir_count = validated["dir_count"]
-        vertical_separation = validated["vertical_separation"]
-        tolerance = validated["tolerance"]
-
-        if property_domain == "energy":
-            if dumped_host_target is None and host_type != "model":
-                raise ValueError(
-                    "host_target is required for property_domain='energy' (or set host_type='model')."
-                )
-            return validate_output(
-                MutationResultModel,
-                apply_dragonfly_energy_properties(
-                    garden_root=garden_root,
-                    host_target=dumped_host_target,
-                    model_target=dumped_model_target,
-                    program_type_identifier=program_type_identifier,
-                    construction_set_identifier=construction_set_identifier,
-                    program_type=dump_input(program_type),
-                    construction_set=dump_input(construction_set),
-                    hvac=dump_input(hvac),
-                    shw=dump_input(shw),
-                    person_count=person_count,
-                    lighting_watts=lighting_watts,
-                    electric_equipment_watts=electric_equipment_watts,
-                    gas_equipment_watts=gas_equipment_watts,
-                    hot_water_flow=hot_water_flow,
-                    infiltration_ach=infiltration_ach,
-                    daylighting_control=dumped_daylighting_control,
-                    daylight_center=dumped_daylight_center,
-                    window_vent_control=dumped_window_vent_control,
-                    window_vent_opening=dumped_window_vent_opening,
-                    fans=dumped_fans,
-                    remove_existing_fans=remove_existing_fans,
-                    process_loads=dumped_process_loads,
-                    remove_existing_process_loads=remove_existing_process_loads,
-                    diversify=dumped_diversify,
-                    ceiling_plenum_construction=dump_input(ceiling_plenum_construction),
-                    floor_plenum_construction=dump_input(floor_plenum_construction),
-                    construction=dump_input(construction),
-                    transmittance_schedule=dump_input(transmittance_schedule),
-                ),
-            )
-
-        if property_domain == "radiance":
-            if dumped_host_target is None:
-                raise ValueError("host_target is required for property_domain='radiance'.")
-            return validate_output(
-                MutationResultModel,
-                apply_dragonfly_radiance_properties(
-                    garden_root=garden_root,
-                    host_target=dumped_host_target,
-                    model_target=dumped_model_target,
-                    modifier_set_identifier=modifier_set_identifier,
-                    modifier_set=dump_input(modifier_set),
-                    modifier=dump_input(modifier),
-                    grid_parameter_type=grid_parameter_type,
-                    grid_dimension=grid_dimension,
-                    grid_offset=grid_offset,
-                    wall_offset=wall_offset,
-                    face_type=face_type,
-                    aperture_type=aperture_type,
-                    punched_geometry=punched_geometry,
-                    dir_count=dir_count,
-                    start_vector=start_vector,
-                    mesh_radius=mesh_radius,
-                    include_mesh=include_mesh,
-                    remove_existing_grid_parameters=remove_existing_grid_parameters,
-                ),
-            )
-
-        if property_domain == "window":
-            resolved_window = dumped_window_param
-            if resolved_window is None:
-                if parameter_type is None:
-                    raise ValueError(
-                        "Provide window_parameter dict or parameter_type with its fields."
-                    )
-                if dumped_host_target is None and host_type is None:
-                    return validate_output(
-                        MutationResultModel,
-                        create_dragonfly_window_parameter(
-                            garden_root=garden_root,
-                            parameter_type=parameter_type,
-                            window_ratio=window_ratio,
-                            rect_split=rect_split,
-                            window_height=window_height,
-                            sill_height=sill_height,
-                            horizontal_separation=horizontal_separation,
-                            vertical_separation=vertical_separation,
-                            width=width,
-                            height=height,
-                            window_area=window_area,
-                            window_width=window_width,
-                            origins=origins,
-                            widths=widths,
-                            heights=heights,
-                            polygons=polygons,
-                            are_doors=are_doors,
-                        ),
-                    )
-                resolved_window = {
-                    k: v
-                    for k, v in {
-                        "parameter_type": parameter_type,
-                        "window_ratio": window_ratio,
-                        "rect_split": rect_split,
-                        "window_height": window_height,
-                        "sill_height": sill_height,
-                        "horizontal_separation": horizontal_separation,
-                        "vertical_separation": vertical_separation,
-                        "width": width,
-                        "height": height,
-                        "window_area": window_area,
-                        "window_width": window_width,
-                        "origins": origins,
-                        "widths": widths,
-                        "heights": heights,
-                        "polygons": polygons,
-                        "are_doors": are_doors,
-                    }.items()
-                    if v is not None
-                }
-            return validate_output(
-                MutationResultModel,
-                apply_dragonfly_window_parameter(
-                    garden_root=garden_root,
-                    window_parameter=resolved_window,
-                    host_type=host_type,
-                    host_target=dumped_host_target,
-                    model_target=dumped_model_target,
-                    application_scope=application_scope,
-                    segment_index=segment_index,
-                ),
-            )
-
-        if property_domain == "shading":
-            resolved_shading = dumped_shading_param
-            if resolved_shading is None:
-                if parameter_type is None or depth is None:
-                    raise ValueError(
-                        "Provide shading_parameter dict or both parameter_type and depth."
-                    )
-                if dumped_host_target is None and host_type is None:
-                    return validate_output(
-                        MutationResultModel,
-                        create_dragonfly_shading_parameter(
-                            garden_root=garden_root,
-                            parameter_type=parameter_type,
-                            depth=depth,
-                            angle=angle,
-                            distance=distance,
-                            louver_count=louver_count,
-                            offset=offset,
-                            contour_vector=contour_vector,
-                            flip_start_side=flip_start_side,
-                        ),
-                    )
-                resolved_shading = {
-                    k: v
-                    for k, v in {
-                        "parameter_type": parameter_type,
-                        "depth": depth,
-                        "angle": angle,
-                        "distance": distance,
-                        "louver_count": louver_count,
-                        "offset": offset,
-                        "contour_vector": contour_vector,
-                        "flip_start_side": flip_start_side,
-                    }.items()
-                    if v is not None
-                }
-            return validate_output(
-                MutationResultModel,
-                apply_dragonfly_shading_parameter(
-                    garden_root=garden_root,
-                    shading_parameter=resolved_shading,
-                    host_type=host_type,
-                    host_target=dumped_host_target,
-                    model_target=dumped_model_target,
-                    application_scope=application_scope,
-                    segment_index=segment_index,
-                ),
-            )
-
-        if property_domain == "skylight":
-            resolved_skylight = dumped_skylight_param
-            if resolved_skylight is None:
-                if parameter_type is None:
-                    raise ValueError(
-                        "Provide skylight_parameter dict or parameter_type with its fields."
-                    )
-                if dumped_host_target is None and host_type is None:
-                    return validate_output(
-                        MutationResultModel,
-                        create_dragonfly_skylight_parameter(
-                            garden_root=garden_root,
-                            parameter_type=parameter_type,
-                            skylight_area=skylight_area,
-                            skylight_ratio=skylight_ratio,
-                            spacing=spacing,
-                            polygons=polygons,
-                            are_doors=are_doors,
-                        ),
-                    )
-                resolved_skylight = {
-                    k: v
-                    for k, v in {
-                        "parameter_type": parameter_type,
-                        "skylight_area": skylight_area,
-                        "skylight_ratio": skylight_ratio,
-                        "spacing": spacing,
-                        "polygons": polygons,
-                        "are_doors": are_doors,
-                    }.items()
-                    if v is not None
-                }
-            return validate_output(
-                MutationResultModel,
-                apply_dragonfly_skylight_parameter(
-                    garden_root=garden_root,
-                    skylight_parameter=resolved_skylight,
-                    host_type=host_type,
-                    host_target=dumped_host_target,
-                    model_target=dumped_model_target,
-                ),
-            )
-
-        if property_domain == "clerestory":
-            if dumped_clerestory_param is None:
-                raise ValueError("clerestory_parameter dict is required for property_domain='clerestory'.")
-            return validate_output(
-                MutationResultModel,
-                apply_dragonfly_clerestory_parameter(
-                    garden_root=garden_root,
-                    clerestory_parameter=dumped_clerestory_param,
-                    host_target=dumped_host_target,
-                    story_identifier=story_identifier,
-                    model_target=dumped_model_target,
-                ),
-            )
-
-        return validate_output(
-            MutationResultModel,
-            apply_dragonfly_wall_properties(
-                garden_root=garden_root,
-                host_target=dumped_host_target,
-                host_type=host_type,
-                model_target=dumped_model_target,
-                segment_index=segment_index,
-                air_boundary=air_boundary,
-                air_boundaries=air_boundaries,
-                boundary_condition=dumped_boundary_condition,
-                guide_lines=guide_lines,
-                room_identifiers=room_identifiers,
-                wall_modifiers=dumped_wall_modifiers,
-                tolerance=tolerance,
-            ),
-        )
 
     @mcp.tool(
         name="DF_Inspect_Model",
+        annotations=READ_ONLY,
         tags={"dragonfly", "inspect", "summary", "geometry", "attributes", "query", "target"},
         timeout=30,
     )
@@ -1769,6 +1534,8 @@ def register(mcp: FastMCP) -> None:
         dumped_target = dump_target(target)
 
         if view == "model_summary":
+            from garden.dragonfly_core.model_io import get_dragonfly_model_summary
+
             return validate_output(
                 QueryResultModel,
                 get_dragonfly_model_summary(
@@ -1777,6 +1544,8 @@ def register(mcp: FastMCP) -> None:
                 ),
             )
         if view == "properties_summary":
+            from garden.dragonfly_core.properties import get_dragonfly_properties_summary
+
             return validate_output(
                 QueryResultModel,
                 get_dragonfly_properties_summary(
@@ -1785,6 +1554,8 @@ def register(mcp: FastMCP) -> None:
                 ),
             )
         if view == "geometry_properties":
+            from garden.dragonfly_core.queries import get_dragonfly_geometry_properties
+
             return validate_output(
                 QueryResultModel,
                 get_dragonfly_geometry_properties(
@@ -1795,6 +1566,8 @@ def register(mcp: FastMCP) -> None:
                 ),
             )
         if view == "list_attributes":
+            from garden.dragonfly_core.queries import list_dragonfly_room2d_attributes
+
             return validate_output(
                 QueryResultModel,
                 list_dragonfly_room2d_attributes(
@@ -1804,6 +1577,8 @@ def register(mcp: FastMCP) -> None:
             )
         if not attribute:
             raise ValueError("attribute is required for view='query_by_attribute'.")
+        from garden.dragonfly_core.queries import query_dragonfly_room2ds_by_attribute
+
         return validate_output(
             QueryResultModel,
             query_dragonfly_room2ds_by_attribute(
@@ -1817,6 +1592,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Search_Objects",
+        annotations=READ_ONLY,
         tags={"dragonfly", "search", "building", "story", "room2d", "context-shade", "target"},
         timeout=20,
     )
@@ -1871,6 +1647,8 @@ def register(mcp: FastMCP) -> None:
         ] = None,
     ) -> QueryResultModel:
         """Search and inspect Dragonfly Buildings, Stories, Room2Ds, or ContextShades."""
+        from garden.dragonfly_core.search import search_dragonfly_model_objects
+
         return validate_output(
             QueryResultModel,
             search_dragonfly_model_objects(
@@ -1891,6 +1669,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Transfer_Model",
+        annotations=LOCAL_WRITE,
         tags={"dragonfly", "honeybee", "import", "export", "dfjson", "geojson", "convert", "target"},
         timeout=60,
     )
@@ -2028,6 +1807,8 @@ def register(mcp: FastMCP) -> None:
                 raise ValueError(
                     "file_path and file_type are required for operation='import_file'."
                 )
+            from garden.dragonfly_core.model_files import import_dragonfly_model_file
+
             return validate_output(
                 ArtifactResultModel,
                 import_dragonfly_model_file(
@@ -2051,6 +1832,8 @@ def register(mcp: FastMCP) -> None:
         if operation == "export_file":
             if not file_type:
                 raise ValueError("file_type is required for operation='export_file'.")
+            from garden.dragonfly_core.model_files import export_dragonfly_model_file
+
             return validate_output(
                 ArtifactResultModel,
                 export_dragonfly_model_file(
@@ -2066,6 +1849,8 @@ def register(mcp: FastMCP) -> None:
             )
 
         if operation == "to_honeybee":
+            from garden.dragonfly_core.conversion import dragonfly_model_to_honeybee
+
             return validate_output(
                 ArtifactResultModel,
                 dragonfly_model_to_honeybee(
@@ -2085,6 +1870,8 @@ def register(mcp: FastMCP) -> None:
                 ),
             )
 
+        from garden.dragonfly_core.conversion import honeybee_model_to_dragonfly
+
         return validate_output(
             ArtifactResultModel,
             honeybee_model_to_dragonfly(
@@ -2098,6 +1885,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_To_Visualization_Set",
+        annotations=LOCAL_WRITE,
         tags={"dragonfly", "visualization", "visualization-set", "display", "target"},
         timeout=45,
     )
@@ -2254,6 +2042,10 @@ def register(mcp: FastMCP) -> None:
         dumped_targets = dump_targets(targets)
 
         if mode == "model":
+            from garden.dragonfly_core.display import (
+                dragonfly_model_to_visualization_set,
+            )
+
             return validate_output(
                 MutationResultModel,
                 dragonfly_model_to_visualization_set(
@@ -2277,6 +2069,10 @@ def register(mcp: FastMCP) -> None:
             )
 
         if mode == "targets":
+            from garden.dragonfly_core.display import (
+                dragonfly_targets_to_visualization_set,
+            )
+
             return validate_output(
                 MutationResultModel,
                 dragonfly_targets_to_visualization_set(
@@ -2300,6 +2096,10 @@ def register(mcp: FastMCP) -> None:
                 raise ValueError(
                     "Provide attribute_result, attribute, room_attrs, or face_attrs for mode='attribute'."
                 )
+            from garden.dragonfly_core.display import (
+                dragonfly_room2d_attribute_to_visualization_set,
+            )
+
             return validate_output(
                 MutationResultModel,
                 dragonfly_room2d_attribute_to_visualization_set(
@@ -2315,6 +2115,10 @@ def register(mcp: FastMCP) -> None:
             )
 
         if mode == "envelope_edges":
+            from garden.dragonfly_core.display import (
+                dragonfly_model_envelope_edges_to_visualization_set,
+            )
+
             return validate_output(
                 MutationResultModel,
                 dragonfly_model_envelope_edges_to_visualization_set(
@@ -2329,6 +2133,10 @@ def register(mcp: FastMCP) -> None:
             )
 
         if mode == "opening_projection":
+            from garden.dragonfly_core.display import (
+                dragonfly_opening_projection_to_visualization_set,
+            )
+
             return validate_output(
                 MutationResultModel,
                 dragonfly_opening_projection_to_visualization_set(
@@ -2351,6 +2159,10 @@ def register(mcp: FastMCP) -> None:
             raise ValueError(
                 "base_model_target and incoming_model_target are required for mode='comparison'."
             )
+        from garden.dragonfly_core.display import (
+            dragonfly_models_to_comparison_visualization_set,
+        )
+
         return validate_output(
             MutationResultModel,
             dragonfly_models_to_comparison_visualization_set(
@@ -2369,6 +2181,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Validate_Model",
+        annotations=READ_ONLY,
         tags={"dragonfly", "validate", "qa", "target"},
         timeout=30,
     )
@@ -2383,6 +2196,8 @@ def register(mcp: FastMCP) -> None:
         ] = None,
     ) -> ValidationResultModel:
         """Validate a Dragonfly Model for geometry, adjacency, and property issues."""
+        from garden.dragonfly_core.model_io import validate_dragonfly_model
+
         return validate_output(
             ValidationResultModel,
             validate_dragonfly_model(

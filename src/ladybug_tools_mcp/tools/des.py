@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION, LOCAL_WRITE
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     ArtifactTargetRef,
@@ -46,6 +47,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_DES_Create_Object",
+        annotations=LOCAL_WRITE,
         description=(
             "Create and persist any Dragonfly DES authoring object by kind: "
             "thermal_connector, horizontal_pipe_parameter, ghe_soil_parameter, "
@@ -437,6 +439,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_DES_Export_Model",
+        annotations=LOCAL_WRITE,
         description=(
             "Export a Garden Dragonfly Model to URBANopt or DES handoff artifacts. "
             "Use export_kind='urbanopt' for feature GeoJSON + HBJSON artifacts (with "
@@ -571,6 +574,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_DES_Run_Step",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Run one post-URBANopt DES workflow step: assign_building_loads, sys_param, "
             "write_modelica_project, or modelica_simulation. Asynchronous steps write a "

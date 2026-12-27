@@ -1515,7 +1515,6 @@ fn build_legend_returns_authentic_ladybug_legends_for_all_modes() {
     let leg_type = build_legend(&scene, ColorBy::Type);
     assert_eq!(leg_type.key, "type");
     assert!(!leg_type.is_continuous);
-    assert_eq!(leg_type.min_val, None);
     let keys: Vec<&str> = leg_type.entries.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(
         keys,

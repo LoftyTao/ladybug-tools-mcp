@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
-use serde::de::{self, Deserializer};
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
 /// Current schema version for Garden `tmp/web_view/` protocol JSON files.
@@ -328,24 +328,15 @@ pub struct LegendEntry {
 /// Structured Ladybug Tools legend specification derived from a [`SceneData`] and [`ColorBy`] mode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LegendData {
-    /// Semantic mode key matching [`ColorBy::as_str`] (e.g. `"type"`, `"boundary_condition"`, `"wwr"`).
+    /// Semantic mode key matching [`ColorBy::as_str`] (e.g. `"type"`, `"boundary_condition"`, `"story"`).
     pub key: String,
-    /// Default English legend title (e.g. `"Face Type"`, `"Boundary Condition"`, `"Window-to-Wall Ratio"`).
+    /// Default English legend title (e.g. `"Face Type"`, `"Boundary Condition"`, `"Story"`).
     pub title: String,
-    /// `true` for continuous numeric color ramps (e.g. WWR), `false` for discrete categorical legends.
+    /// `true` for continuous numeric color ramps, `false` for discrete categorical legends.
     pub is_continuous: bool,
     /// Ordered swatch entries (canonical `honeybee-display` order for Type/BC, elevation/alphabetical
-    /// order for room attributes, or low-to-high tick stops for continuous WWR).
+    /// order for room attributes).
     pub entries: Vec<LegendEntry>,
-    /// Minimum numeric domain value for continuous legends (e.g. `Some(0.0)` for WWR).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_val: Option<f32>,
-    /// Maximum numeric domain value for continuous legends (e.g. `Some(100.0)` for WWR).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_val: Option<f32>,
-    /// Unit string for continuous legends (e.g. `Some("%")`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
 }
 
 /// Attribute coloring modes supported by the viewer and Garden `present.json`,
@@ -387,6 +378,20 @@ impl ColorBy {
             Self::Hvac => "hvac",
         }
     }
+
+    /// Parse a `ColorBy` mode from CLI or protocol strings (case-insensitive, supporting aliases).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "type" | "face_type" => Ok(Self::Type),
+            "boundary_condition" | "boundary" | "bc" => Ok(Self::BoundaryCondition),
+            "story" | "stories" => Ok(Self::Story),
+            "zone" | "zones" => Ok(Self::Zone),
+            "program_type" | "program" => Ok(Self::ProgramType),
+            "construction_set" | "construction" | "constr" => Ok(Self::ConstructionSet),
+            "hvac" => Ok(Self::Hvac),
+            other => Err(format!("unsupported color_by value: {other}")),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for ColorBy {
@@ -395,18 +400,8 @@ impl<'de> Deserialize<'de> for ColorBy {
         D: Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
-        let parsed = match raw.trim().to_ascii_lowercase().as_str() {
-            "type" | "face_type" => Self::Type,
-            "boundary_condition" | "bc" => Self::BoundaryCondition,
-            "story" => Self::Story,
-            "zone" => Self::Zone,
-            "program_type" | "program" => Self::ProgramType,
-            "construction_set" | "construction" => Self::ConstructionSet,
-            "hvac" => Self::Hvac,
-            // Gracefully fall back to Type for removed/legacy modes (e.g. "wwr") in saved JSON.
-            _ => Self::Type,
-        };
-        Ok(parsed)
+        // Gracefully fall back to Type for removed/legacy modes (e.g. "wwr") in saved JSON.
+        Ok(Self::parse(&raw).unwrap_or(Self::Type))
     }
 }
 
@@ -545,6 +540,22 @@ impl CameraPreset {
             Self::South => "south",
             Self::East => "east",
             Self::West => "west",
+        }
+    }
+
+    /// Parse a `CameraPreset` from CLI or protocol strings (case-insensitive, supporting aliases).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "keep" => Ok(Self::Keep),
+            "fit" => Ok(Self::Fit),
+            "fit_highlights" | "highlights" => Ok(Self::FitHighlights),
+            "axon" | "iso" | "ne" | "nw" | "se" | "sw" => Ok(Self::Axon),
+            "top" | "plan" => Ok(Self::Top),
+            "north" | "back" => Ok(Self::North),
+            "south" | "front" => Ok(Self::South),
+            "east" | "right" => Ok(Self::East),
+            "west" | "left" => Ok(Self::West),
+            other => Err(format!("unsupported camera preset: {other}")),
         }
     }
 }
@@ -919,10 +930,6 @@ impl Default for CaptureReceipt {
         }
     }
 }
-
-// Keep unused-import lints silent if helper traits are referenced only via serde macros.
-#[allow(dead_code)]
-fn _ensure_de_error<E: de::Error>() {}
 
 #[cfg(test)]
 mod tests {

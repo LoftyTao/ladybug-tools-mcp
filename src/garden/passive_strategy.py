@@ -17,7 +17,7 @@ from ladybug.psychchart import PsychrometricChart
 from ladybug.psychrometrics import humid_ratio_from_db_rh
 from ladybug_comfort.chart.polygonpmv import PolygonPMV
 from ladybug_comfort.chart.polygonutci import PolygonUTCI
-from ladybug_geometry.geometry2d import LineSegment2D, Point2D, Polyline2D
+from ladybug_geometry.geometry2d import LineSegment2D, Point2D
 
 STRATEGY_DISPLAY_NAMES: dict[str, str] = {
     "evaporative_cooling": "Evaporative Cooling",

@@ -73,36 +73,6 @@ def _backport_osm_inplace(osm_path: Path, target_version: str) -> bool:
     return True
 
 
-def backport_osm_if_needed(osm_path: Path | str) -> dict[str, Any]:
-    """Backport *osm_path* in place when Python OpenStudio exceeds CLI version."""
-    path = Path(osm_path)
-    if not path.is_file() or path.suffix.lower() != ".osm":
-        return {"backported": False, "target_version": None, "warning": None}
-
-    try:
-        target = _resolve_backport_target()
-    except Exception as exc:
-        return {
-            "backported": False,
-            "target_version": None,
-            "warning": f"Skipped OSM backport target resolution: {exc}",
-        }
-
-    if target is None:
-        return {"backported": False, "target_version": None, "warning": None}
-
-    try:
-        changed = _backport_osm_inplace(path, target)
-    except Exception as exc:
-        return {
-            "backported": False,
-            "target_version": target,
-            "warning": f"Failed to backport OSM {path.name} to OpenStudio {target}: {exc}",
-        }
-
-    return {"backported": changed, "target_version": target, "warning": None}
-
-
 def _extract_tokens(args: Any) -> list[str]:
     if isinstance(args, (list, tuple)):
         return [str(part) for part in args]

@@ -17,8 +17,8 @@ from honeybee_energy.measure import Measure
 from ladybug.ddy import DDY
 from ladybug.epw import EPW
 
-from ladybug_tools_mcp.contracts import make_report
-from ladybug_tools_mcp.runtime_home import safe_ascii_temp_dir as _safe_ascii_temp_dir
+from garden.contracts import make_report
+from garden.paths import safe_ascii_temp_dir as _safe_ascii_temp_dir
 from garden.background import capture_recipe_stdio, submit_worker_process
 from garden.manifest import GardenManifest, utc_now_iso
 from garden.paths import (
@@ -53,7 +53,6 @@ ENERGY_RUN_RECIPES = {
     "openstudio_osm",
 }
 ENERGY_RUNS_DIR = Path("runs") / "energy"
-ENERGY_RUN_INDEX = ENERGY_RUNS_DIR / "index.json"
 OUTPUT_NAMES = (
     "eio",
     "err",
@@ -184,8 +183,6 @@ _ENERGY_RUNS = RunManager(
     default_recipe=ENERGY_RUN_RECIPE,
     allowed_recipes=ENERGY_RUN_RECIPES,
     run_id_prefix="energy",
-    use_uuid_fallback=True,
-    target_run_id_required=False,
     not_found_label="Energy",
     public_fields=ENERGY_RUN_PUBLIC_FIELDS,
 )
@@ -1518,8 +1515,9 @@ def _recipe_outputs(
     *,
     garden_root_path: Path,
     run_dir: Path,
-    warnings: list[str],
+    warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
+    del warnings
     outputs = []
     recipe_dir = run_dir / "openstudio"
     osw_path = recipe_dir / "out.osw"
@@ -1875,7 +1873,6 @@ def _mark_energy_failed(
         record["outputs"] = _recipe_outputs(
             garden_root_path=garden_root,
             run_dir=run_dir,
-            warnings=warnings,
         )
     except (OSError, ValueError):
         record["outputs"] = _missing_outputs()
@@ -2076,7 +2073,6 @@ def _prepare_annual_energy_run(
             _recipe_outputs(
                 garden_root_path=garden_root_path,
                 run_dir=run_dir,
-                warnings=warnings,
             )
             if status == "failed"
             else _missing_outputs()
@@ -2186,7 +2182,6 @@ def _execute_annual_energy_run(
                     "outputs": _recipe_outputs(
                         garden_root_path=garden_root,
                         run_dir=run_dir,
-                        warnings=warnings,
                     ),
                     "warnings": warnings,
                 }
@@ -2239,7 +2234,6 @@ def _execute_annual_energy_run(
     outputs = _recipe_outputs(
         garden_root_path=garden_root,
         run_dir=run_dir,
-        warnings=warnings,
     )
     osw_output = _outputs_map({"outputs": outputs}).get("osw", {})
     if osw_output.get("exists") and osw_output.get("path"):
@@ -2509,30 +2503,6 @@ def start_energy_run(
     return result
 
 
-def list_energy_runs(
-    *,
-    garden_root: str,
-    status: str | None = None,
-) -> dict[str, Any]:
-    """List Energy simulation runs registered in a Garden."""
-    garden_root_path = _garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    records = [_public_run(record) for record in _read_index(garden_root_path)]
-    if status:
-        records = [record for record in records if record.get("status") == status]
-    return {
-        "matches": records,
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "count": len(records),
-            "status": status or "all",
-        },
-        "report": make_report(
-            status="ok", message=f"Found {len(records)} energy run(s)."
-        ),
-    }
-
-
 def get_energy_run(
     *,
     garden_root: str,
@@ -2542,8 +2512,9 @@ def get_energy_run(
     """Get one Energy simulation run record."""
     garden_root_path = _garden_root(garden_root)
     manifest = GardenManifest.read(garden_root_path)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    raw_record = _run_record_by_id(garden_root_path, resolved_run_id)
+    resolved_run_id, raw_record = _ENERGY_RUNS.resolve_record(
+        garden_root_path, run_target, run_id, garden_id=manifest.garden_id
+    )
     record = _public_run(raw_record)
     outputs = list(record.get("outputs", []))
     status = record.get("status")
@@ -2580,34 +2551,6 @@ def get_energy_run(
     }
 
 
-def list_energy_run_outputs(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """List output files for one Energy simulation run."""
-    garden_root_path = _garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(garden_root_path, resolved_run_id)
-    outputs = list(record.get("outputs", []))
-    return {
-        "matches": outputs,
-        "outputs": outputs,
-        "files": outputs,
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "run_id": resolved_run_id,
-            "count": len(outputs),
-        },
-        "report": make_report(
-            status="ok",
-            message=f"Found {len(outputs)} output(s) for energy run {resolved_run_id}.",
-        ),
-    }
-
-
 def read_energy_eui(
     *,
     garden_root: str,
@@ -2617,8 +2560,9 @@ def read_energy_eui(
     """Read the EUI JSON output for one Energy simulation run."""
     garden_root_path = _garden_root(garden_root)
     manifest = GardenManifest.read(garden_root_path)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(garden_root_path, resolved_run_id)
+    resolved_run_id, record = _ENERGY_RUNS.resolve_record(
+        garden_root_path, run_target, run_id, garden_id=manifest.garden_id
+    )
     outputs = list(record.get("outputs", []))
     output_map = _outputs_map(record)
     eui_output = output_map.get("eui")
@@ -2791,6 +2735,7 @@ def read_energy_errors(
     manifest = GardenManifest.read(garden_root_path)
     resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
     record = _run_record_by_id(garden_root_path, resolved_run_id)
+    _ENERGY_RUNS.validate_binding(manifest.garden_id, record, run_target=run_target)
     try:
         err_summary = _err_summary(
             garden_root=garden_root_path,

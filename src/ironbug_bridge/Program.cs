@@ -76,7 +76,6 @@ internal static class Program
         string? openStudioCSharpDir = null;
         bool serve = false;
         string? oneShotCommand = null;
-        string? payloadFile = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -93,9 +92,6 @@ internal static class Program
                     break;
                 case "--command" when i + 1 < args.Length:
                     oneShotCommand = args[++i];
-                    break;
-                case "--payload-file" when i + 1 < args.Length:
-                    payloadFile = args[++i];
                     break;
             }
         }
@@ -123,12 +119,7 @@ internal static class Program
         if (!string.IsNullOrWhiteSpace(oneShotCommand))
         {
             JsonElement? payload = null;
-            if (!string.IsNullOrWhiteSpace(payloadFile))
-            {
-                var raw = File.ReadAllText(payloadFile, Encoding.UTF8);
-                payload = JsonDocument.Parse(raw).RootElement.Clone();
-            }
-            else if (string.Equals(oneShotCommand.Trim(), "health", StringComparison.OrdinalIgnoreCase) || !Console.IsInputRedirected)
+            if (string.Equals(oneShotCommand.Trim(), "health", StringComparison.OrdinalIgnoreCase) || !Console.IsInputRedirected)
             {
                 payload = JsonDocument.Parse("{}").RootElement.Clone();
             }
@@ -196,7 +187,6 @@ internal static class Program
                 "validate" => HandleValidate(builder, paramsEl),
                 "inspect" => HandleInspect(builder, paramsEl),
                 "reverse_parse" => HandleReverseParse(builder, paramsEl),
-                "decompile" => HandleReverseParse(builder, paramsEl),
                 _ => throw new InvalidOperationException($"Unsupported bridge method: {method}"),
             };
 

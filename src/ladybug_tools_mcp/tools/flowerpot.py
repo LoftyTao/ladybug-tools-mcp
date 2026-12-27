@@ -8,6 +8,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from flowerpot.active_context import read_active_context, read_latest_active_context
+from ladybug_tools_mcp.effects import LOCAL_MODIFY, LOCAL_WRITE, READ_ONLY
 from ladybug_tools_mcp.contracts import (
     FlowerpotRef,
     GardenTargetRef,
@@ -37,6 +38,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FP_Cleanup_All",
+        annotations=LOCAL_MODIFY,
         description=(
             'Clean only Garden-local Flowerpot handoff maintenance state: registry entries and '
             'Flowerpot item files. Use orphaned for missing item files, expired with '
@@ -48,7 +50,6 @@ def register(mcp: FastMCP) -> None:
             "flowerpot",
             "handoff",
         },
-        annotations={"destructiveHint": True},
         timeout=20,
     )
     def cleanup_flowerpots(
@@ -95,6 +96,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FP_Create",
+        annotations=LOCAL_WRITE,
         description=(
             'Create or reuse an opaque Garden-local Flowerpot handoff record from existing Garden '
             'truth, a base Honeybee/Dragonfly model slot, or a registered typed target. Use this '
@@ -174,6 +176,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FP_Get_Active_Context",
+        annotations=READ_ONLY,
         description=(
             'Read the Garden-local active Flowerpot context file for prompts about Grasshopper, '
             'current model, active model, 当前模型, or 正在编辑的模型. Use garden_root for an exact Garden '
@@ -189,7 +192,6 @@ def register(mcp: FastMCP) -> None:
             "handoff",
         },
         timeout=20,
-        annotations={"readOnlyHint": True},
     )
     def get_active_context(
         garden_root: Annotated[
@@ -229,6 +231,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="FP_Get",
+        annotations=READ_ONLY,
         description=(
             'Read, list, or summarize Garden-local Flowerpot handoff context while keeping '
             'Flowerpot dictionaries opaque. Use garden_root alone to list registered Flowerpots, '
@@ -242,7 +245,6 @@ def register(mcp: FastMCP) -> None:
             "target",
         },
         timeout=20,
-        annotations={"readOnlyHint": True},
     )
     def get_flowerpot(
         garden_root: Annotated[

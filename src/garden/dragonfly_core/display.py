@@ -21,7 +21,6 @@ from honeybee_display.attr import FaceAttribute, RoomAttribute
 from ladybug_display.geometry3d import DisplayFace3D
 from ladybug_display.visualization import (
     AnalysisGeometry,
-    ContextGeometry,
     VisualizationData,
     VisualizationSet,
 )
@@ -34,7 +33,7 @@ from garden.honeybee_core.model_io import (
 )
 from garden.paths import slugify_name
 from garden.visualize.artifacts import save_visualization_set
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 def _summarize_visualization_set(
@@ -431,9 +430,14 @@ def dragonfly_object_to_visualization_set(
 ) -> dict[str, Any]:
     """Create a VisualizationSet preview for one Dragonfly object target."""
     garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_target = resolve_model_target(garden_root_path, model_target)
-    model = load_dragonfly_model(garden_root_path, resolved_target)
     object_target = normalize_dragonfly_object_target(target)
+    manifest, resolved_target = resolve_model_target(
+        garden_root_path,
+        model_target,
+        object_targets=[object_target],
+        target_labels=["target"],
+    )
+    model = load_dragonfly_model(garden_root_path, resolved_target)
     preview_model, selected = _subset_model_from_targets(model, [object_target])
     object_type = str(object_target["object_type"])
     return _visualization_set_from_preview_model(
@@ -458,78 +462,6 @@ def dragonfly_object_to_visualization_set(
     )
 
 
-def dragonfly_building_to_visualization_set(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    name: str | None = None,
-    return_visualization_set: bool = True,
-) -> dict[str, Any]:
-    """Create a VisualizationSet preview for one Dragonfly Building target."""
-    return dragonfly_object_to_visualization_set(
-        garden_root=garden_root,
-        target=target,
-        model_target=model_target,
-        name=name,
-        return_visualization_set=return_visualization_set,
-    )
-
-
-def dragonfly_story_to_visualization_set(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    name: str | None = None,
-    return_visualization_set: bool = True,
-) -> dict[str, Any]:
-    """Create a VisualizationSet preview for one Dragonfly Story target."""
-    return dragonfly_object_to_visualization_set(
-        garden_root=garden_root,
-        target=target,
-        model_target=model_target,
-        name=name,
-        return_visualization_set=return_visualization_set,
-    )
-
-
-def dragonfly_room2d_to_visualization_set(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    name: str | None = None,
-    return_visualization_set: bool = True,
-) -> dict[str, Any]:
-    """Create a VisualizationSet preview for one Dragonfly Room2D target."""
-    return dragonfly_object_to_visualization_set(
-        garden_root=garden_root,
-        target=target,
-        model_target=model_target,
-        name=name,
-        return_visualization_set=return_visualization_set,
-    )
-
-
-def dragonfly_context_shade_to_visualization_set(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    name: str | None = None,
-    return_visualization_set: bool = True,
-) -> dict[str, Any]:
-    """Create a VisualizationSet preview for one Dragonfly ContextShade target."""
-    return dragonfly_object_to_visualization_set(
-        garden_root=garden_root,
-        target=target,
-        model_target=model_target,
-        name=name,
-        return_visualization_set=return_visualization_set,
-    )
-
-
 def dragonfly_selection_to_visualization_set(
     *,
     garden_root: str,
@@ -544,10 +476,40 @@ def dragonfly_selection_to_visualization_set(
     object_targets = selection.get("object_targets")
     if not isinstance(object_targets, list):
         raise ValueError("selection.object_targets must be a list.")
+    normalized_object_targets = [
+        normalize_dragonfly_object_target(item) for item in object_targets
+    ]
     garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_target = resolve_model_target(garden_root_path, model_target)
+    manifest, resolved_target = resolve_model_target(
+        garden_root_path,
+        model_target,
+        object_targets=normalized_object_targets,
+        target_labels=[
+            f"selection.object_targets[{idx}]"
+            for idx in range(len(normalized_object_targets))
+        ]
+        if normalized_object_targets
+        else None,
+    )
+    if "garden_id" in selection:
+        sel_gid = selection["garden_id"]
+        if not isinstance(sel_gid, str) or not sel_gid.strip():
+            raise ValueError("selection.garden_id must be a non-empty string when provided.")
+        if sel_gid != manifest.garden_id:
+            raise ValueError("selection belongs to a different Garden.")
+    if "model_identifier" in selection:
+        sel_mid = selection["model_identifier"]
+        if not isinstance(sel_mid, str) or not sel_mid.strip():
+            raise ValueError(
+                "selection.model_identifier must be a non-empty string when provided."
+            )
+        if sel_mid != resolved_target["model_identifier"]:
+            raise ValueError(
+                f"selection belongs to Dragonfly model {sel_mid!r}, "
+                f"expected {resolved_target['model_identifier']!r}."
+            )
     model = load_dragonfly_model(garden_root_path, resolved_target)
-    preview_model, selected = _subset_model_from_targets(model, object_targets)
+    preview_model, selected = _subset_model_from_targets(model, normalized_object_targets)
     return _visualization_set_from_preview_model(
         garden_root_path=garden_root_path,
         manifest=manifest,

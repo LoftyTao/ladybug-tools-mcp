@@ -21,6 +21,7 @@ from garden.run_energy._schemas import (
     validate_simulation_control,
     validate_sizing,
 )
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION, LOCAL_WRITE, READ_ONLY
 from ladybug_tools_mcp.contracts import (
     ArtifactTargetRef,
     BuildingModelTargetRef,
@@ -64,6 +65,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="LB_Manage_Weather",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Manage Garden weather_file targets and EPW weather DataCollections via action: "
             "search (local Garden targets by default, or remote catalog when scope='remote'), "
@@ -275,6 +277,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_Simulation_Parameter",
+        annotations=LOCAL_WRITE,
         description="Create a SimulationParameter target, output_request target, or inspect OpenStudio measures.",
         tags={"energy", "energyplus", "author", "parameter", "simulation", "report", "measures"},
         timeout=20,
@@ -544,6 +547,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Start_Simulation",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Start a Honeybee Energy annual-energy-use simulation for a Garden Honeybee model "
             "with Garden-managed EPW/DDY weather. By default starts asynchronously and returns "
@@ -553,7 +557,7 @@ def register(mcp: FastMCP) -> None:
             "sim_par, optional output_request_target, additional_idf_path/additional_idf_text, "
             "and measures_path."
         ),
-        tags={"energy", "simulate", "epw", "poll", "start"},
+        tags={"energy", "energyplus", "simulate", "epw", "poll", "start"},
         timeout=3600,
     )
     def start_energy_run(
@@ -719,6 +723,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Run_Simulation_File",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Run a user-edited EnergyPlus .idf file or OpenStudio .osm file inside a Garden. "
             "When file_type='auto', the tool infers idf vs osm from file_path extension. Runs in "
@@ -791,6 +796,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Summarize_Results",
+        annotations=READ_ONLY,
         description=(
             "Summarize one completed Garden energy_run by intent: energy_use (whole-building EUI "
             "from eui.json), loads (annual or monthly SQL end-use loads without double-counting), "
@@ -802,7 +808,6 @@ def register(mcp: FastMCP) -> None:
             "Use EP_Read_Result_Data for raw SQL/DataCollection access and model geometry matching."
         ),
         tags={"energy", "result", "summary", "loads", "peaks", "eui", "sizing", "tabular"},
-        annotations={"readOnlyHint": True},
         timeout=60,
     )
     def summarize_energy_results(
@@ -913,6 +918,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Read_Result_Data",
+        annotations=LOCAL_WRITE,
         description=(
             "Read EnergyPlus SQL results from a completed Garden energy_run as compact Ladybug "
             "DataCollection summaries with result_context provenance. Use output names from "
@@ -922,7 +928,7 @@ def register(mcp: FastMCP) -> None:
             "summary_view.first_data_collection_target for visualization tools. Optionally pass "
             "match_to='rooms'|'faces'|'auto' to match DataCollections to Honeybee Model rooms/faces."
         ),
-        tags={"energy", "result", "sql", "data-collection"},
+        tags={"energy", "hourly", "result", "sql", "data-collection"},
         timeout=60,
     )
     def read_energy_result_data(
@@ -1043,6 +1049,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Read_Errors",
+        annotations=READ_ONLY,
         description=(
             "Read a bounded EnergyPlus ERR text output for one Garden energy_run target and "
             "summarize warning/severe/fatal counts. If the ERR contains Severe or Fatal errors, "
@@ -1053,7 +1060,6 @@ def register(mcp: FastMCP) -> None:
             "with recommended_next_tools (GD_Poll_Run, GD_Read_Run_Logs)."
         ),
         tags={"energy", "result", "err", "diagnostics"},
-        annotations={"readOnlyHint": True},
         timeout=20,
     )
     def read_energy_errors(

@@ -324,11 +324,8 @@ class TransientCalculation(object):
     def to_therm_xml_str(self):
         """Get an THERM XML string of the transient calculation options."""
         xml_root = self.to_therm_xml()
-        try:  # try to indent the XML to make it read-able
-            ET.indent(xml_root)
-            return ET.tostring(xml_root, encoding='unicode')
-        except AttributeError:  # we are in Python 2 and no indent is available
-            return ET.tostring(xml_root)
+        ET.indent(xml_root)
+        return ET.tostring(xml_root, encoding='unicode')
 
     @classmethod
     def from_therm_xml(cls, xml_element):

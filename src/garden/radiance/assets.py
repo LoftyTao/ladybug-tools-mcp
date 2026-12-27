@@ -19,9 +19,10 @@ from garden.honeybee_core.model_io import (
 )
 from garden.honeybee_core.locate import find_object
 from garden.honeybee_core.targets import normalize_honeybee_object_target
-from garden.manifest import GardenManifest, utc_now_iso
+from garden.manifest import GardenManifest
 from garden.paths import slugify_name, to_posix_relative
-from ladybug_tools_mcp.contracts import (
+from garden.radiance._common import _register_artifact
+from garden.contracts import (
     make_artifact_receipt,
     make_persistence_receipt,
     make_report,
@@ -70,24 +71,6 @@ def _resolve_output_dir(garden_root: Path, output_subdir: str) -> Path:
     output_dir.relative_to(garden_root)
     output_dir.mkdir(parents=True, exist_ok=True)
     return output_dir
-
-
-def _register_artifact(
-    manifest: GardenManifest,
-    *,
-    artifact_type: str,
-    name: str,
-    path: str,
-    source: dict[str, Any],
-) -> dict[str, Any]:
-    record = {
-        "artifact_type": artifact_type,
-        "name": name,
-        "path": path,
-        "source": source,
-        "created_at": utc_now_iso(),
-    }
-    return manifest.upsert_artifact(record)
 
 
 def _target(

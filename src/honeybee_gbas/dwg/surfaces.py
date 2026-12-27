@@ -17,7 +17,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 
 from .. import model as hb
-from .geometry import OVERLAY_PRECISION_MM, _Surface, _compare, convex_regions, coverage, opening_points, simple_roof_regions, wall_points
+from .geometry import OVERLAY_PRECISION_MM, _Surface, _compare, convex_regions, coverage, opening_points, polygons, simple_roof_regions, wall_points
 from .orientation import vertical_wall_normal
 from .records import (
     add_native, attach_room_properties, attach_surface_properties, floor_frame, opening,
@@ -810,15 +810,9 @@ def planar_polygon(geometry, plane, scale=1.0):
         raise
 
 
-def polygons(shape):
-    if shape.geom_type == "Polygon":
-        return [shape] if shape.area > 0 else []
-    return [piece for item in getattr(shape, "geoms", ()) for piece in polygons(item)]
-
-
 def source_parts(shape, plane):
     result = []
-    for polygon in polygons(shape):
+    for polygon in polygons(shape, min_area=0):
         def ring(coordinates):
             return tuple(plane.xy_to_xyz(Point2D(x, y)) for x, y in list(coordinates)[:-1])
         geometry = Face3D(ring(polygon.exterior.coords), plane=plane, holes=tuple(ring(hole.coords) for hole in polygon.interiors) or None)
@@ -1133,75 +1127,6 @@ def promote_inclined_enclosures(drawing, report, angle_tolerance=1.0):
     return promoted
 
 
-def compare_native_enclosures(manifest, geometry):
-    expected = manifest.get("enclosure_carriers", {})
-    layouts = {row["story"]: row for row in manifest["floors"]}
-    layouts[manifest["roof_layout"]["story"]] = manifest["roof_layout"]
-    primary = min((row for row in manifest["floors"] if not row.get("series")), key=lambda row: row["floor_number"])
-    origin = tuple(primary["offset_mm"][axis] - primary["frame"]["alignment_mm"][axis] for axis in range(2))
-    native = defaultdict(list)
-    for floor in geometry.get("storeys", []):
-        for key in ("wall_details", "floor_details"):
-            for row in floor.get(key, []):
-                if row.get("handle"):
-                    native[row["handle"].upper()].append(row)
-    parts = []
-    for source in expected.get("parts", []):
-        handle = format(source["handle"], "X")
-        matches = native[handle]
-        actual = matches[0] if len(matches) == 1 else {}
-        floor = layouts[source["story"]]
-        points = [Point3D(point[0] - floor["offset_mm"][0] + origin[0],
-                          point[1] - floor["offset_mm"][1] + origin[1],
-                          point[2] + floor["reference_elevation_mm"]) for point in source["boundary_mm"]]
-        face = Face3D(tuple(points))
-        source_shape = Polygon([tuple(face.plane.xyz_to_xy(point)) for point in points])
-        observed = [Point3D(*point) for point in actual.get("boundary_mm", [])]
-        shape = Polygon([tuple(face.plane.xyz_to_xy(point)) for point in observed]) if len(observed) >= 3 else Polygon()
-        difference = source_shape.symmetric_difference(shape).area / 1e6 if shape.is_valid else None
-        plane_distance = max((face.plane.distance_to_point(point) for point in observed), default=None)
-        glazed = source["native_carrier"] == "inclined_skylight"
-        children = actual.get("openings", [])
-        opening = children[0] if len(children) == 1 else {}
-        expected_area = source_shape.area / 1e6
-        actual_area = opening.get("area_m2") if glazed else actual.get("main_area_m2")
-        simplified = not matches and not glazed and expected_area <= 1e-4
-        if simplified:
-            actual_area = 0.0
-        construction = opening.get("construction_id") if glazed else actual.get("construction_id")
-        area_difference = actual_area - expected_area if actual_area is not None else None
-        owner_matched = str(opening.get("handle") or "").upper() == handle and str(opening.get("owner_handle") or "").upper() == handle if glazed else not children
-        native_room = source["native_room_code"]
-        room_matched = native_room in (actual.get("left_room"), actual.get("right_room"))
-        passed = simplified or (actual.get("native_class") == "SEFloor" and room_matched and owner_matched
-                  and difference is not None and difference <= max(1e-6, expected_area * 1e-6)
-                  and plane_distance is not None and plane_distance <= 1.0
-                  and area_difference is not None and abs(area_difference) <= max(1e-6, expected_area * 1e-6)
-                  and construction == source.get("construction_id"))
-        parts.append({"handle": handle, "identifier": source["identifier"], "source_kind": source["kind"],
-                      "native_carrier": source["native_carrier"], "native_class": actual.get("native_class"),
-                      "source_area_m2": expected_area, "native_thermal_area_m2": actual_area,
-                      "area_difference_m2": area_difference, "symmetric_difference_m2": difference,
-                      "maximum_plane_distance_mm": plane_distance, "expected_construction_id": source.get("construction_id"),
-                      "native_construction_id": construction, "native_owner_matched": owner_matched,
-                      "room_matched": room_matched, "native_tiny_opaque_part_simplified": simplified, "passed": passed})
-    helpers = []
-    for identity in expected.get("positive_virtual_topology_walls", []):
-        matches = native[format(identity, "X")]
-        row = matches[0] if len(matches) == 1 else {}
-        flags = int(row.get("flags_hex", "0"), 16)
-        passed = row.get("native_class") == "SEWall" and bool(flags & 0x40) and not flags & 0x100
-        helpers.append({"handle": format(identity, "X"), "native_flags_hex": row.get("flags_hex"), "passed": passed})
-    simplified_area = sum(row["source_area_m2"] for row in parts if row["native_tiny_opaque_part_simplified"])
-    return {"passed": geometry.get("assembled") is True and simplified_area <= 1e-4 and all(row["passed"] for row in (*parts, *helpers)),
-             "scope": "thermal_native_geometry_area_construction_room_and_full_window_owner_after_initialization",
-             "parts": parts, "positive_virtual_topology_walls": helpers,
-             "native_tiny_opaque_simplification_area_m2": simplified_area,
-             "maximum_native_tiny_opaque_simplification_area_m2": 1e-4,
-             "tiny_part_policy": "retained_source_CAD_geometry; native_thermal_assembly_simplification; opaque_only_and_model_total_bounded",
-            "native_classification_difference": "source_wall_and_window_parts_use_native_roof_and_skylight_categories"}
-
-
 def add_shade_meshes(drawing, model, report):
     floors = {row["story"]: row for row in report["floors"]}
     room_floors = {row["identifier"]: floors[row["story"]] for row in report["rooms"]}
@@ -1264,56 +1189,3 @@ def compare_shade_meshes(model, report, polyfaces, bases):
     identifiers = [row["identifier"] for row in records]
     complete = len(identifiers) == len(set(identifiers)) and set(identifiers) == set(components)
     return {"scope": "SDK shade geometry versus independently decoded native polyface vertices, indices, source identities and absolute placement", "source_objects": len(components), "complete": complete, "passed": complete and all(row["passed"] for row in records), "records": records, "host_validation": "pending"}
-
-
-def compare_assembled_shades(model, manifest, native_report):
-    floors = {row["story"]: row for row in manifest["floors"]}
-    if manifest.get("site_layout"):
-        floors[manifest["site_layout"]["story"]] = manifest["site_layout"]
-    records = [row for row in manifest.get("shading", {}).get("records", []) if not row["is_indoor"]]
-    handles = {format(handle, "X"): row for row in records for handle in row["handles"]}
-    components = {item.identifier: (item, "Shade") for item in model.shades if not item.is_indoor}
-    components.update((item.identifier, (item, "ShadeMesh")) for item in model.shade_meshes)
-    assembly = native_report.get("result") or native_report.get("assembly") or {}
-    observed = {}
-    issues = []
-    native_count = 0
-    observed_floors = list(assembly.get("floors", []))
-    if assembly.get("site_shading"):
-        observed_floors.append(assembly["site_shading"])
-    for floor in observed_floors:
-        count = floor.get("shade_objects", 0)
-        meshes, identities = floor.get("shade_faces", []), floor.get("shade_handles", [])
-        native_count += count
-        if len(meshes) != count or len(identities) != count:
-            issues.append({"code": "shade_list_coverage_required", "story": floor["story"]})
-        expected = floors.get(floor["story"])
-        for identity, mesh in zip(identities, meshes):
-            identity = str(identity or "").upper()
-            source = handles.get(identity)
-            if source is None or expected is None or source["story"] != floor["story"] or identity in observed:
-                issues.append({"code": "shade_source_mapping_required", "handle": identity, "story": floor["story"]})
-                continue
-            triangles = []
-            for face in mesh:
-                if len(face) != 4:
-                    issues.append({"code": "shade_face_geometry_required", "handle": identity})
-                    continue
-                points = [tuple(point[axis] * 1000 + (expected["frame"]["alignment_mm"][axis] - expected["offset_mm"][axis] if axis < 2 else 0.0) for axis in range(3)) for point in face]
-                for indices in ((0, 1, 2), (0, 2, 3)):
-                    triangle = tuple(points[index] for index in indices)
-                    if hb._triangle_area(triangle) > 1e-6:
-                        triangles.append(triangle)
-            observed[identity] = triangles
-    result = []
-    frame = SimpleNamespace(offset_mm=(0.0, 0.0), source_elevation_mm=0.0)
-    for identifier, component in components.items():
-        row = next((row for row in records if row["identifier"] == identifier), {})
-        source_handles = [format(handle, "X") for handle in row.get("handles", [])]
-        expected = hb.source_triangles(*component, frame, hb.unit_scale(model.units))
-        triangles = [triangle for handle in source_handles for triangle in observed.get(handle, [])]
-        passed = bool(source_handles and all(handle in observed for handle in source_handles) and hb.triangles_match(expected, triangles, 0.1))
-        result.append({"identifier": identifier, "passed": passed, "handles": source_handles, "source_triangles": len(expected), "native_triangles": len(triangles)})
-    complete = len(records) == len(components) and {row["identifier"] for row in records} == set(components) and set(observed) == set(handles) and native_count == len(handles)
-    passed = native_report.get("status") in {"completed", "review_required"} and assembly.get("assembled") is True and complete and not issues and all(row["passed"] for row in result)
-    return {"scope": "BESI assembled exterior shading meshes, persisted source handles and absolute source geometry", "passed": bool(passed), "complete": complete, "source_objects": len(components), "native_meshes": native_count, "records": result, "issues": issues, "indoor_geometry_objects": manifest.get("shading", {}).get("indoor_shades", 0), "calculation_coefficients": "pending"}

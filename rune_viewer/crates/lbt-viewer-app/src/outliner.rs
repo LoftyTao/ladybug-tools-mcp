@@ -1,8 +1,8 @@
-//! Direct Honeybee Schema outliner tree, ownership lookups, and AI context formatting.
+//! Direct Honeybee Schema outliner tree, ownership lookups, and surface normal helpers.
 
 use std::collections::HashMap;
 
-use lbt_scene::{ObjectKind, ObjectRecord, PinStatus, SceneData, SpatialPin, ValidationIssue};
+use lbt_scene::{ObjectKind, ObjectRecord, SceneData};
 
 /// Direct Honeybee Schema outliner tree rooted at `Model`:
 ///
@@ -280,11 +280,6 @@ pub fn find_parent_room<'a>(scene: &'a SceneData, rec: &'a ObjectRecord) -> Opti
     None
 }
 
-/// Escalate a picked `object_id` to its owning `Room` id (or keep `object_id` if orphaned).
-pub fn escalate_to_room_id(scene: &SceneData, object_id: u32) -> u32 {
-    find_owner_room_id(scene, object_id).unwrap_or(object_id)
-}
-
 /// Compute an average surface normal for `object_id` directly from `scene.vertices`.
 pub fn average_object_normal(scene: &SceneData, object_id: u32) -> Option<[f32; 3]> {
     let mut sum = [0.0_f32; 3];
@@ -307,76 +302,14 @@ pub fn average_object_normal(scene: &SceneData, object_id: u32) -> Option<[f32; 
     Some([sum[0] / len, sum[1] / len, sum[2] / len])
 }
 
-/// Format an orientation cardinal/tilt string from a unit normal (Z-up, +Y = North, +X = East).
+/// Format an orientation cardinal/tilt string from a surface normal (Z-up, +Y = North, +X = East),
+/// delegating to [`lbt_scene::orientation_label`] so the horizontal threshold matches across crates.
 pub fn orientation_from_normal(normal: [f32; 3]) -> &'static str {
-    let [nx, ny, nz] = normal;
-    if nz >= 0.85 {
-        return "Horizontal Up";
+    match lbt_scene::orientation_label(normal) {
+        "horizontal_up" => "Horizontal Up",
+        "horizontal_down" => "Horizontal Down",
+        cardinal => cardinal,
     }
-    if nz <= -0.85 {
-        return "Horizontal Down";
-    }
-    let deg = nx.atan2(ny).to_degrees().rem_euclid(360.0);
-    if !(22.5..337.5).contains(&deg) {
-        "N"
-    } else if deg < 67.5 {
-        "NE"
-    } else if deg < 112.5 {
-        "E"
-    } else if deg < 157.5 {
-        "SE"
-    } else if deg < 202.5 {
-        "S"
-    } else if deg < 247.5 {
-        "SW"
-    } else if deg < 292.5 {
-        "W"
-    } else {
-        "NW"
-    }
-}
-
-/// Return all object IDs matching `anchor` in kind and primary semantic attributes.
-pub fn select_similar_ids(scene: &SceneData, anchor: &ObjectRecord) -> Vec<u32> {
-    scene
-        .objects
-        .iter()
-        .filter(|cand| {
-            if cand.kind != anchor.kind {
-                return false;
-            }
-            match anchor.kind {
-                ObjectKind::Room => {
-                    if anchor.program_type.is_some() {
-                        cand.program_type == anchor.program_type
-                    } else if anchor.story.is_some() {
-                        cand.story == anchor.story
-                    } else {
-                        true
-                    }
-                }
-                ObjectKind::Face => {
-                    cand.face_type == anchor.face_type
-                        && cand.boundary_condition == anchor.boundary_condition
-                }
-                ObjectKind::Door => {
-                    cand.is_glass == anchor.is_glass
-                        && (anchor.boundary_condition.is_none()
-                            || cand.boundary_condition == anchor.boundary_condition)
-                }
-                ObjectKind::Aperture => {
-                    anchor.boundary_condition.is_none()
-                        || cand.boundary_condition == anchor.boundary_condition
-                }
-                ObjectKind::Shade => {
-                    cand.is_indoor_shade == anchor.is_indoor_shade
-                        && cand.is_detached_shade == anchor.is_detached_shade
-                        && cand.is_shade_mesh == anchor.is_shade_mesh
-                }
-            }
-        })
-        .map(|cand| cand.object_id)
-        .collect()
 }
 
 /// Expand any `Room` object IDs into their renderable descendant mesh IDs (for GPU highlight/isolation).
@@ -401,103 +334,6 @@ pub fn expand_render_ids(scene: &SceneData, selected_ids: &[u32]) -> Vec<u32> {
         }
     }
     out
-}
-
-/// Resolve a `ValidationIssue` to matching `object_id`s in `scene`.
-pub fn issue_object_ids(scene: &SceneData, issue: &ValidationIssue) -> Vec<u32> {
-    let mut ids = Vec::new();
-    if let Some(target) = &issue.target
-        && let Some(rec) = scene.find_by_target(target)
-    {
-        ids.push(rec.object_id);
-    }
-    for target in &issue.targets {
-        if let Some(rec) = scene.find_by_target(target)
-            && !ids.contains(&rec.object_id)
-        {
-            ids.push(rec.object_id);
-        }
-    }
-    for elem_id in &issue.element_id {
-        for rec in &scene.objects {
-            if rec.identifier == *elem_id && !ids.contains(&rec.object_id) {
-                ids.push(rec.object_id);
-            }
-        }
-    }
-    ids
-}
-
-/// Build a compact AI context prompt referencing current selection, open spatial pins, and `GD_Web_View_Get_Context`.
-pub fn format_ai_context_prompt(
-    model_label: &str,
-    garden_root: Option<&str>,
-    selected: &[&ObjectRecord],
-    annotations: &[SpatialPin],
-    validation_issues: &[ValidationIssue],
-) -> String {
-    let open_pins: Vec<&SpatialPin> = annotations
-        .iter()
-        .filter(|p| p.status == PinStatus::Open)
-        .collect();
-
-    let mut lines = Vec::new();
-    match garden_root {
-        Some(root) => lines.push(format!(
-            "[Honeybee 3D Viewer Context] Model: {model_label} | Garden: {root}"
-        )),
-        None => lines.push(format!("[Honeybee 3D Viewer Context] Model: {model_label}")),
-    }
-
-    if selected.is_empty() {
-        lines.push("Selected: none".to_owned());
-    } else {
-        let names: Vec<String> = selected
-            .iter()
-            .take(6)
-            .map(|rec| format!("{}:{}", rec.kind.as_str(), rec.identifier))
-            .collect();
-        let extra = if selected.len() > 6 {
-            format!(" (+{} more)", selected.len() - 6)
-        } else {
-            String::new()
-        };
-        lines.push(format!("Selected ({}): {}{extra}", selected.len(), names.join(", ")));
-    }
-
-    if open_pins.is_empty() {
-        lines.push("Open Pins: 0".to_owned());
-    } else {
-        let pin_summaries: Vec<String> = open_pins
-            .iter()
-            .take(5)
-            .map(|pin| {
-                let target_txt = pin
-                    .target
-                    .as_ref()
-                    .map(|t| format!("{}:{}", t.object_type.as_str(), t.object_identifier))
-                    .unwrap_or_else(|| "point".to_owned());
-                let comment = if pin.comment.trim().is_empty() {
-                    "(no comment)"
-                } else {
-                    pin.comment.trim()
-                };
-                format!("{} [{}]: {}", pin.id, target_txt, comment)
-            })
-            .collect();
-        lines.push(format!(
-            "Open Pins ({}): {}",
-            open_pins.len(),
-            pin_summaries.join(" | ")
-        ));
-    }
-
-    if !validation_issues.is_empty() {
-        lines.push(format!("Validation Issues: {}", validation_issues.len()));
-    }
-
-    lines.push("Call GD_Web_View_Get_Context to inspect structured targets, world_point coordinates, and resolve pins.".to_owned());
-    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -597,27 +433,12 @@ mod tests {
 
         assert_eq!(find_owner_room_id(&scene, 5), Some(1));
         assert_eq!(find_owner_room_id(&scene, 7), None);
-        assert_eq!(escalate_to_room_id(&scene, 3), 1);
-        assert_eq!(escalate_to_room_id(&scene, 7), 7);
         assert_eq!(expand_render_ids(&scene, &[1]), vec![1, 2, 3, 4, 5, 6]);
 
-        let pin = SpatialPin {
-            id: "pin_1".to_owned(),
-            status: PinStatus::Open,
-            target: Some(scene.objects[1].target.clone()),
-            world_point: Some([1.0, 2.0, 3.0]),
-            comment: "Add overhang".to_owned(),
-            ..Default::default()
-        };
-        let prompt = format_ai_context_prompt(
-            "Office",
-            Some("/tmp/garden"),
-            &[&scene.objects[1]],
-            &[pin],
-            &[],
-        );
-        assert!(prompt.contains("face:Face_South"));
-        assert!(prompt.contains("Add overhang"));
-        assert!(prompt.contains("GD_Web_View_Get_Context"));
+        // Unified 0.7 horizontal threshold matching lbt_scene::orientation_label
+        assert_eq!(orientation_from_normal([0.0, 0.0, 1.0]), "Horizontal Up");
+        assert_eq!(orientation_from_normal([0.0, 0.6, 0.8]), "Horizontal Up");
+        assert_eq!(orientation_from_normal([0.0, 0.0, -1.0]), "Horizontal Down");
+        assert_eq!(orientation_from_normal([0.0, -1.0, 0.0]), "S");
     }
 }

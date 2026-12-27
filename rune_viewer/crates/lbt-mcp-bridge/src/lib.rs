@@ -14,8 +14,8 @@ pub use mcp_server::{
     McpViewerBackend, encode_base64, mcp_tool_definitions,
 };
 pub use watcher::{
-    CAPTURES_DIR_REL, GardenBridge, GardenBridgeStub, GardenWatcher, WEB_VIEW_DIR_REL,
-    capture_request_path, captures_dir, interaction_state_path, present_path, web_view_dir,
+    CAPTURES_DIR_REL, GardenBridge, GardenWatcher, capture_request_path, interaction_state_path,
+    present_path, web_view_dir,
 };
 pub use wgpu_backend::{WgpuMcpBackend, run_default_mcp_stdio};
 

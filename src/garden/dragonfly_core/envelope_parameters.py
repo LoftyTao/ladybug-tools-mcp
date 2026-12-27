@@ -33,47 +33,21 @@ from dragonfly.windowparameter import (
 )
 from honeybee.boundarycondition import boundary_conditions
 from ladybug_geometry.geometry2d import LineSegment2D, Point2D, Polygon2D, Vector2D
-from ladybug_geometry.geometry3d import Point3D
 
 from garden.dragonfly_core.model_io import (
-    load_dragonfly_model,
     resolve_model_target,
-    save_dragonfly_model,
+    load_target_model,
+    save_changed_model,
 )
 from garden.dragonfly_core.targets import (
     make_dragonfly_object_target,
     normalize_dragonfly_object_target,
 )
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 
 
 def _garden_root(garden_root: str) -> Path:
     return Path(garden_root).expanduser().resolve()
-
-
-def _load_target_model(
-    garden_root: str,
-    model_target: dict[str, Any] | None,
-) -> tuple[Path, Any, dict[str, Any], Model]:
-    garden_root_path = _garden_root(garden_root)
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
-    model = load_dragonfly_model(garden_root_path, resolved_model_target)
-    return garden_root_path, manifest, resolved_model_target, model
-
-
-def _save_changed_model(
-    garden_root: Path,
-    manifest: Any,
-    model_target: dict[str, Any],
-    model: Model,
-) -> tuple[dict[str, Any], str]:
-    return save_dragonfly_model(
-        garden_root,
-        manifest,
-        model,
-        name=str(model_target["model_identifier"]),
-        set_base=manifest.base_dragonfly_model == model_target,
-    )
 
 
 def _receipt(
@@ -689,12 +663,14 @@ def apply_dragonfly_window_parameter(
     segment_index: int | list[int] | None = None,
 ) -> dict[str, Any]:
     """Apply a Dragonfly WindowParameter using public SDK set methods."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    resolved_host_type = _host_type_from_target(host_type, host_target)
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
+        expected_host_type=resolved_host_type if host_target is not None else None,
     )
     parameter = _window_parameter_from_dict(window_parameter)
-    resolved_host_type = _host_type_from_target(host_type, host_target)
     resolved_host_type, host_identifier = _apply_to_host(
         model=model,
         host_type=resolved_host_type,
@@ -704,7 +680,7 @@ def apply_dragonfly_window_parameter(
         application_scope=application_scope,
         segment_index=segment_index,
     )
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -756,12 +732,14 @@ def apply_dragonfly_shading_parameter(
     segment_index: int | list[int] | None = None,
 ) -> dict[str, Any]:
     """Apply a Dragonfly ShadingParameter using public SDK set methods."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    resolved_host_type = _host_type_from_target(host_type, host_target)
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
+        expected_host_type=resolved_host_type if host_target is not None else None,
     )
     parameter = _shading_parameter_from_dict(shading_parameter)
-    resolved_host_type = _host_type_from_target(host_type, host_target)
     resolved_host_type, host_identifier = _apply_to_host(
         model=model,
         host_type=resolved_host_type,
@@ -771,7 +749,7 @@ def apply_dragonfly_shading_parameter(
         application_scope=application_scope,
         segment_index=segment_index,
     )
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -821,12 +799,14 @@ def apply_dragonfly_skylight_parameter(
     model_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Apply a Dragonfly SkylightParameter to a Room2D, Story, Building, or Model."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    resolved_host_type = _host_type_from_target(host_type, host_target)
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
+        expected_host_type=resolved_host_type if host_target is not None else None,
     )
     parameter = _skylight_parameter_from_dict(skylight_parameter)
-    resolved_host_type = _host_type_from_target(host_type, host_target)
     resolved_host_type, host_identifier = _apply_to_host(
         model=model,
         host_type=resolved_host_type,
@@ -836,7 +816,7 @@ def apply_dragonfly_skylight_parameter(
         application_scope="roof",
         segment_index=None,
     )
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -884,15 +864,22 @@ def apply_dragonfly_clerestory_parameter(
     model_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Attach a DetailedClerestory to a Story's RoofSpecification."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
-        garden_root,
-        model_target,
-    )
-    if story_identifier is None and host_target is not None:
+    if host_target is not None:
         normalized = normalize_dragonfly_object_target(host_target, expected_type="story")
-        story_identifier = str(normalized["object_identifier"])
+        target_story_id = str(normalized["object_identifier"])
+        if story_identifier is not None and story_identifier != target_story_id:
+            raise ValueError(
+                "story_identifier must match host_target.object_identifier when both are provided."
+            )
+        story_identifier = target_story_id
     if not story_identifier:
         raise ValueError("apply_dragonfly_clerestory_parameter requires a Story target or story_identifier.")
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
+        garden_root,
+        model_target,
+        host_target=host_target,
+        expected_host_type="story" if host_target is not None else None,
+    )
     story = _story_by_identifier(model, story_identifier)
     if story.roof is None:
         raise ValueError(
@@ -904,7 +891,7 @@ def apply_dragonfly_clerestory_parameter(
         list(story.roof.geometry),
         clerestory_parameters=[*existing, clerestory],
     )
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -970,11 +957,17 @@ def apply_dragonfly_wall_properties(
     tolerance: float = 0.01,
 ) -> dict[str, Any]:
     """Configure Room2D air boundaries, wall boundary conditions, or Story wall modifiers."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    resolved_host_type = _host_type_from_target(host_type, host_target)
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target if wall_modifiers is None else None,
+        expected_host_type=(
+            resolved_host_type
+            if (wall_modifiers is None and host_target is not None)
+            else None
+        ),
     )
-    resolved_host_type = _host_type_from_target(host_type, host_target)
     host_identifier = model.identifier
     if wall_modifiers is not None:
         parsed_modifiers: dict[str, tuple[list[Any], list[Any]]] = {}
@@ -1077,7 +1070,7 @@ def apply_dragonfly_wall_properties(
             "or wall_modifiers dict."
         )
 
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,

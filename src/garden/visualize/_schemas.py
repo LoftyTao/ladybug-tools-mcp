@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ladybug_tools_mcp.contracts import (
+from garden.comfort_schemas import _coerce_point_input, _coerce_target
+from garden.contracts import (
     DataCollectionTargetRef,
     RunTargetRef,
     dump_input,
@@ -32,18 +33,6 @@ MonthlyChartTimeInterval = Literal[
 ]
 
 
-def _coerce_target(value: Any, ref_cls: type[BaseModel], field_name: str) -> dict[str, Any] | None:
-    if value is None:
-        return None
-    dumped = dump_input(value)
-    if not isinstance(dumped, dict):
-        raise ValueError(f"{field_name} must be a target dictionary.")
-    try:
-        return ref_cls.model_validate(dumped).model_dump(exclude_none=True)
-    except ValidationError as exc:
-        raise ValueError(f"Invalid {field_name}: {exc}") from exc
-
-
 def _coerce_axis_bounds(value: Any, field_name: str) -> list[float | None] | float | None:
     if value is None:
         return None
@@ -64,133 +53,78 @@ def _coerce_axis_bounds(value: Any, field_name: str) -> list[float | None] | flo
     raise ValueError(f"{field_name} must be a number, list of numbers/null, or null.")
 
 
-def _coerce_point_input(value: Any, field_name: str) -> dict[str, Any] | list[float] | None:
-    if value is None:
-        return None
-    dumped = dump_input(value)
-    if isinstance(dumped, dict):
-        return dumped
-    if isinstance(dumped, list) and all(
-        not isinstance(v, bool) and isinstance(v, (int, float)) for v in dumped
-    ):
-        return [float(v) for v in dumped]
-    raise ValueError(f"{field_name} must be a [x, y, z] list or Point3D dict.")
-
-
 class ChartVisualizationArgs(BaseModel):
     """Validated top-level arguments for ``LB_Chart_To_Visualization_Set``."""
 
     model_config = ConfigDict(extra="forbid")
 
-    chart_type: ChartType
-    export_format: ChartExportFormat = "visualization_set"
-    garden_root: str | None = None
-    legend_parameter: dict[str, Any] | None = None
-    x_dim: float | None = None
-    y_dim: float | None = None
-    width: int | None = None
-    height: int | None = None
-    name: str | None = None
-    output_subdir: str | None = None
-    return_visualization_set: bool = True
-    energy_run_target: dict[str, Any] | None = None
-    run_id: str | None = None
-    output_name: str | None = None
-    collection_index: int = 0
-    run_period_index: int | None = None
-    data_collection: dict[str, Any] | None = None
-    data_collection_target: dict[str, Any] | None = None
-    series: list[dict[str, Any]] | None = None
-    time_interval: MonthlyChartTimeInterval = "as_is"
-    chart_title: str | None = None
-    y_axis_title: str | None = None
-    stack: bool = False
-    percentile: float = 34
-    time_marks: bool = False
-    temperature_target: dict[str, Any] | None = None
-    relative_humidity_target: dict[str, Any] | None = None
-    strategy_layers: list[dict[str, Any]] | None = None
-    average_pressure: float = 101325
-    base_point: dict[str, Any] | list[float] | None = None
-    min_temperature: float = -20
-    max_temperature: float = 50
-    max_humidity_ratio: float = 0.03
-    use_ip: bool = False
-    z: float = 0
-    plot_wet_bulb: bool = False
-    direction_data_collection: dict[str, Any] | None = None
-    direction_data_collection_target: dict[str, Any] | None = None
-    analysis_data_collection: dict[str, Any] | None = None
-    analysis_data_collection_target: dict[str, Any] | None = None
-    direction_count: int = 36
-    calm_threshold: float = 1e-10
-    analysis_period: dict[str, Any] | str | None = None
-    north: float = 0.0
-    show_zeros: bool = False
-    frequency_labels: bool = True
-    z_dim: float = 0.0
-    reverse_y: bool = False
-    custom_hours: list[int] | None = None
-    y_axis_min: list[float | None] | float | None = None
-    y_axis_max: list[float | None] | float | None = None
-    comfort_polygon: dict[str, Any] | None = None
-    include_passive_strategies: bool = True
-    passive_strategy_parameters: dict[str, Any] | None = None
-    passive_strategies: list[str] | None = None
-    incident_irradiance_target: dict[str, Any] | None = None
-    outdoor_temperature_target: dict[str, Any] | None = None
-    operative_temperature_target: dict[str, Any] | None = None
-    air_temperature_target: dict[str, Any] | None = None
-    mean_radiant_temperature_target: dict[str, Any] | None = None
-    air_speed_target: dict[str, Any] | None = None
-    wind_speed_target: dict[str, Any] | None = None
-    comfort_parameter: dict[str, Any] | None = None
-    min_prevailing: float = 10
-    max_prevailing: float = 33
-    min_operative: float = 14
-    max_operative: float = 40
-
-    @field_validator("x_dim", "y_dim", "average_pressure", "max_humidity_ratio")
-    @classmethod
-    def _validate_positive_float(cls, value: float | None) -> float | None:
-        if value is not None and value <= 0.0:
-            raise ValueError("Dimension/pressure/humidity ratio overrides must be > 0.")
-        return value
-
-    @field_validator("width", "height")
-    @classmethod
-    def _validate_positive_pixel_hint(cls, value: int | None) -> int | None:
-        if value is not None and value < 1:
-            raise ValueError("width and height must be >= 1 when provided.")
-        return value
-
-    @field_validator("collection_index", "run_period_index")
-    @classmethod
-    def _validate_non_negative_index(cls, value: int | None) -> int | None:
-        if value is not None and value < 0:
-            raise ValueError("Index fields must be >= 0.")
-        return value
-
-    @field_validator("percentile")
-    @classmethod
-    def _validate_percentile(cls, value: float) -> float:
-        if not (0.0 <= value <= 100.0):
-            raise ValueError("percentile must be between 0 and 100.")
-        return value
-
-    @field_validator("direction_count")
-    @classmethod
-    def _validate_direction_count(cls, value: int) -> int:
-        if value < 3:
-            raise ValueError("direction_count must be >= 3.")
-        return value
-
-    @field_validator("calm_threshold")
-    @classmethod
-    def _validate_calm_threshold(cls, value: float) -> float:
-        if value < 0.0:
-            raise ValueError("calm_threshold must be >= 0.")
-        return value
+    chart_type: ChartType = Field(description="Chart type.")
+    export_format: ChartExportFormat = Field('visualization_set', description="Output format.")
+    garden_root: str | None = Field(None, description="Garden root path.")
+    legend_parameter: dict[str, Any] | None = Field(None, description="LegendParameters overrides dict.")
+    x_dim: float | None = Field(None, gt=0, description="Model X dimension.")
+    y_dim: float | None = Field(None, gt=0, description="Model Y dimension.")
+    width: int | None = Field(None, ge=1, description="Width px (see LB_Export_Visualization_Set).")
+    height: int | None = Field(None, ge=1, description="Height px (see LB_Export_Visualization_Set).")
+    name: str | None = Field(None, description="Output name.")
+    output_subdir: str | None = Field(None, description="HTML subdir.")
+    return_visualization_set: bool = Field(True, description="Return VisualizationSet JSON (False recommended).")
+    energy_run_target: dict[str, Any] | None = Field(None, description="SQL run target.")
+    run_id: str | None = Field(None, description="SQL run_id.")
+    output_name: str | None = Field(None, description="SQL output.")
+    collection_index: int = Field(0, ge=0, description="SQL index.")
+    run_period_index: int | None = Field(None, ge=0, description="Run period idx.")
+    data_collection: dict[str, Any] | None = Field(None, description="DataCollection dict.")
+    data_collection_target: dict[str, Any] | None = Field(None, description="DataCollection target.")
+    series: list[dict[str, Any]] | None = Field(None, description="Series list.")
+    time_interval: MonthlyChartTimeInterval = Field('as_is', description="as_is, hourly, daily, monthly, total_*.")
+    chart_title: str | None = Field(None, description="Chart title.")
+    y_axis_title: str | None = Field(None, description="Y-axis label.")
+    stack: bool = Field(False, description="Stack series.")
+    percentile: float = Field(34, ge=0, le=100, description="Percentile 0-100.")
+    time_marks: bool = Field(False, description="Hour marks.")
+    temperature_target: dict[str, Any] | None = Field(None, description="Air temp target.")
+    relative_humidity_target: dict[str, Any] | None = Field(None, description="RH % target.")
+    strategy_layers: list[dict[str, Any]] | None = Field(None, description="Overlay specs.")
+    average_pressure: float = Field(101325, gt=0, description="Pressure Pa.")
+    base_point: dict[str, Any] | list[float] | None = Field(None, description="Origin point.")
+    min_temperature: float = Field(-20, description="Min temp C.")
+    max_temperature: float = Field(50, description="Max temp C.")
+    max_humidity_ratio: float = Field(0.03, gt=0, description="Max hum ratio.")
+    use_ip: bool = Field(False, description="IP units.")
+    z: float = Field(0, description="Z elevation.")
+    plot_wet_bulb: bool = Field(False, description="Wet-bulb lines.")
+    direction_data_collection: dict[str, Any] | None = Field(None, description="Wind dir dict.")
+    direction_data_collection_target: dict[str, Any] | None = Field(None, description="Wind dir target.")
+    analysis_data_collection: dict[str, Any] | None = Field(None, description="Petal dict.")
+    analysis_data_collection_target: dict[str, Any] | None = Field(None, description="Petal target.")
+    direction_count: int = Field(36, ge=3, description="Bins >=3.")
+    calm_threshold: float = Field(1e-10, ge=0, description="Calm thresh.")
+    analysis_period: dict[str, Any] | str | None = Field(None, description="AnalysisPeriod.")
+    north: float = Field(0.0, description="North deg.")
+    show_zeros: bool = Field(False, description="Show zeros.")
+    frequency_labels: bool = Field(True, description="Freq rings.")
+    z_dim: float = Field(0.0, description="3D Z scale.")
+    reverse_y: bool = Field(False, description="Reverse Y.")
+    custom_hours: list[int] | None = Field(None, description="Custom hours.")
+    y_axis_min: list[float | None] | float | None = Field(None, description="Lower Y bound.")
+    y_axis_max: list[float | None] | float | None = Field(None, description="Upper Y bound.")
+    comfort_polygon: dict[str, Any] | None = Field(None, description="Polygon dict.")
+    include_passive_strategies: bool = Field(True, description="Passive polygons.")
+    passive_strategy_parameters: dict[str, Any] | None = Field(None, description="Strategy params.")
+    passive_strategies: list[str] | None = Field(None, description="Strategy names.")
+    incident_irradiance_target: dict[str, Any] | None = Field(None, description="Irradiance target.")
+    outdoor_temperature_target: dict[str, Any] | None = Field(None, description="Outdoor target.")
+    operative_temperature_target: dict[str, Any] | None = Field(None, description="Operative target.")
+    air_temperature_target: dict[str, Any] | None = Field(None, description="Air temp target.")
+    mean_radiant_temperature_target: dict[str, Any] | None = Field(None, description="MRT target.")
+    air_speed_target: dict[str, Any] | None = Field(None, description="Air speed target.")
+    wind_speed_target: dict[str, Any] | None = Field(None, description="Wind speed target.")
+    comfort_parameter: dict[str, Any] | None = Field(None, description="PMV/AdaptiveParameter dict.")
+    min_prevailing: float = Field(10, description="Min prevailing C.")
+    max_prevailing: float = Field(33, description="Max prevailing C.")
+    min_operative: float = Field(14, description="Min operative C.")
+    max_operative: float = Field(40, description="Max operative C.")
 
 
 def normalize_chart_inputs(kwargs: dict[str, Any]) -> dict[str, Any]:

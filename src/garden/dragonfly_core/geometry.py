@@ -19,42 +19,18 @@ from ladybug_geometry.geometry3d.pointvector import Point3D, Vector3D
 
 from garden.dragonfly_core.model_io import (
     load_dragonfly_model,
-    normalize_dragonfly_model_target,
     resolve_model_target,
-    save_dragonfly_model,
+    load_target_model,
+    save_changed_model,
 )
 from garden.dragonfly_core.targets import (
     is_dragonfly_model_target,
     make_dragonfly_object_target,
+    normalize_dragonfly_model_target,
     normalize_dragonfly_object_target,
-    object_summary,
 )
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
-
-
-def _load_target_model(
-    garden_root: str,
-    model_target: dict[str, Any] | None,
-) -> tuple[Path, Any, dict[str, Any], Model]:
-    garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
-    model = load_dragonfly_model(garden_root_path, resolved_model_target)
-    return garden_root_path, manifest, resolved_model_target, model
-
-
-def _save_changed_model(
-    garden_root: Path,
-    manifest: Any,
-    model_target: dict[str, Any],
-    model: Model,
-) -> tuple[dict[str, Any], str]:
-    return save_dragonfly_model(
-        garden_root,
-        manifest,
-        model,
-        name=str(model_target["model_identifier"]),
-        set_base=manifest.base_dragonfly_model == model_target,
-    )
+from garden.targets import object_summary
+from garden.contracts import make_persistence_receipt, make_report
 
 
 def _receipt(
@@ -217,7 +193,7 @@ def _resolve_host_stories(
         expected_type=resolved_type,
     )
     target_model_identifier = str(normalized_target["model_identifier"])
-    if target_model_identifier != model.identifier:
+    if target_model_identifier != str(model_target["model_identifier"]):
         raise ValueError("host_target belongs to a different Dragonfly Model.")
     identifier = str(normalized_target["object_identifier"])
     if resolved_type == "story":
@@ -392,7 +368,7 @@ def _batch_result(
         or changes["changed_roof_story_identifiers"]
     )
     if has_changes:
-        updated_model_target, persisted_path = _save_changed_model(
+        updated_model_target, persisted_path = save_changed_model(
             garden_root_path,
             manifest,
             resolved_model_target,
@@ -521,9 +497,10 @@ def solve_dragonfly_story_adjacency(
     resolve_window_conflicts: bool = True,
 ) -> dict[str, Any]:
     """Solve Room2D adjacencies on a Story with Story.solve_room_2d_adjacency."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        story_target=story_target,
     )
     story = _resolve_story(
         model,
@@ -538,7 +515,7 @@ def solve_dragonfly_story_adjacency(
     )
     after_counts = _adjacency_counts(story)
 
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -595,9 +572,10 @@ def reset_dragonfly_story_adjacency(
     model_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reset Story Surface boundary conditions with Story.reset_adjacency."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        story_target=story_target,
     )
     story = _resolve_story(
         model,
@@ -608,7 +586,7 @@ def reset_dragonfly_story_adjacency(
     story.reset_adjacency()
     after_counts = _adjacency_counts(story)
 
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -696,9 +674,10 @@ def clean_dragonfly_room2d_geometry(
         room_identifier = target_identifier
     if not room_identifier:
         raise ValueError("Provide room2d_target or room_identifier.")
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        room2d_target=room2d_target,
     )
     room = _room_by_identifier(model, room_identifier)
     segment_count_before = room.segment_count
@@ -725,7 +704,7 @@ def clean_dragonfly_room2d_geometry(
         )
 
     segment_count_after = room.segment_count
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -802,9 +781,10 @@ def align_dragonfly_room2ds(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
     )
     resolved_host_type, host_identifier, stories = _resolve_host_stories(
         model,
@@ -877,9 +857,10 @@ def intersect_dragonfly_room2ds(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
     )
     resolved_host_type, host_identifier, stories = _resolve_host_stories(
         model,
@@ -977,9 +958,10 @@ def join_small_dragonfly_room2ds(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
     )
     resolved_host_type, host_identifier, stories = _resolve_host_stories(
         model,
@@ -1034,7 +1016,6 @@ def _building_by_identifier(model: Model, identifier: str) -> Building:
 def _resolve_target_buildings(
     model: Model,
     *,
-    model_target: dict[str, Any],
     building_identifier: str | None = None,
     host_type: str | None = None,
     host_target: dict[str, Any] | None = None,
@@ -1091,9 +1072,12 @@ def core_perimeter_dragonfly_room2ds(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
+        story_target=story_target,
+        room2d_target=room2d_target,
     )
     target_room_ids: set[str] | None = None
     if room2d_target is not None or room_identifier is not None:
@@ -1197,13 +1181,13 @@ def pull_dragonfly_stories_to_story(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
     )
     resolved_host_type, host_identifier, buildings = _resolve_target_buildings(
         model,
-        model_target=resolved_model_target,
         building_identifier=building_identifier,
         host_type=host_type,
         host_target=host_target,
@@ -1272,9 +1256,11 @@ def fill_dragonfly_story_holes(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
+        story_target=story_target,
     )
     if story_target is not None or story_identifier is not None:
         story = _resolve_story(
@@ -1342,9 +1328,11 @@ def join_dragonfly_room2ds(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
+        story_target=story_target,
     )
     if story_target is not None or story_identifier is not None:
         story = _resolve_story(
@@ -1412,9 +1400,11 @@ def split_dragonfly_story_with_above(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
+        story_target=story_target,
     )
     before = _room_snapshot(list(model.stories))
     if story_target is not None or story_identifier is not None:
@@ -1440,7 +1430,6 @@ def split_dragonfly_story_with_above(
     else:
         resolved_host_type, host_identifier, buildings = _resolve_target_buildings(
             model,
-            model_target=resolved_model_target,
             building_identifier=building_identifier,
             host_type=host_type,
             host_target=host_target,
@@ -1480,13 +1469,13 @@ def convert_dragonfly_multipliers(
     model_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Expand Story multipliers into explicit unique Story instances."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
     )
     resolved_host_type, host_identifier, buildings = _resolve_target_buildings(
         model,
-        model_target=resolved_model_target,
         building_identifier=building_identifier,
         host_type=host_type,
         host_target=host_target,
@@ -1531,13 +1520,13 @@ def separate_dragonfly_plenums(
         minimum=0,
         inclusive=False,
     )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
     )
     resolved_host_type, host_identifier, buildings = _resolve_target_buildings(
         model,
-        model_target=resolved_model_target,
         building_identifier=building_identifier,
         host_type=host_type,
         host_target=host_target,
@@ -1597,9 +1586,12 @@ def transform_dragonfly_objects(
     op_kind = transform_type.strip().lower().replace("-", "_")
     if op_kind not in {"move", "rotate_xy", "scale"}:
         raise ValueError("transform_type must be move, rotate_xy, or scale.")
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
+        host_target=host_target,
+        story_target=story_target,
+        room2d_target=room2d_target,
     )
     resolved_host_type = "model"
     host_identifier = model.identifier
@@ -1627,7 +1619,6 @@ def transform_dragonfly_objects(
     ):
         resolved_host_type, host_identifier, bldgs = _resolve_target_buildings(
             model,
-            model_target=resolved_model_target,
             building_identifier=building_identifier,
             host_type=host_type,
             host_target=host_target,
@@ -1690,11 +1681,15 @@ def merge_dragonfly_model(
     model_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge another Garden Dragonfly Model into the target Model via Model.add_model."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
     )
-    resolved_incoming_target = normalize_dragonfly_model_target(incoming_model_target)
+    _, resolved_incoming_target = resolve_model_target(
+        garden_root_path,
+        incoming_model_target,
+        manifest=manifest,
+    )
     other_model = load_dragonfly_model(garden_root_path, resolved_incoming_target)
     before = _room_snapshot(list(model.stories))
     before_context_count = len(model.context_shades)

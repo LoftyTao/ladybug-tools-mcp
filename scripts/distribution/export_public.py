@@ -14,7 +14,8 @@ def git(*args, **kwargs):
 
 def local_only(path):
     return (
-        path.startswith(("docs/", "tests/"))
+        path.startswith("docs/")
+        or (path.startswith("tests/") and not path.startswith("tests/contract/"))
         or path == "CONTEXT.md"
         or PurePosixPath(path).name.lower() == "agents.md"
         or (path.startswith(".agents/skills/")

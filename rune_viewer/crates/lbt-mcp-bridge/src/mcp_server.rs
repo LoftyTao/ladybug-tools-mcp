@@ -77,16 +77,6 @@ impl<B: McpViewerBackend> McpServer<B> {
         }
     }
 
-    /// Borrow the underlying backend.
-    pub fn backend(&self) -> &B {
-        &self.backend
-    }
-
-    /// Mutably borrow the underlying backend.
-    pub fn backend_mut(&mut self) -> &mut B {
-        &mut self.backend
-    }
-
     /// Handle a single parsed JSON-RPC 2.0 message, returning `None` for notifications.
     pub fn handle_message(&mut self, msg: &Value) -> Option<Value> {
         let id = msg.get("id").cloned();

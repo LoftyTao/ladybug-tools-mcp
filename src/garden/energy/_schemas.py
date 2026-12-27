@@ -8,12 +8,19 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 
-def _coerce_mapping(value: Any, *, error_message: str) -> dict[str, Any]:
+def _coerce_mapping(
+    value: Any,
+    *,
+    error_message: str | None = None,
+    field_name: str | None = None,
+) -> dict[str, Any]:
     if isinstance(value, BaseModel):
         return value.model_dump(exclude_unset=True)
     if isinstance(value, dict):
         return dict(value)
-    raise ValueError(error_message)
+    if error_message is not None:
+        raise ValueError(error_message)
+    raise ValueError(f"{field_name or 'input'} must be a dictionary.")
 
 
 def _format_loc(loc: tuple[Any, ...]) -> str:
@@ -25,20 +32,23 @@ def _format_validation_error(
     *,
     prefix: str,
     accepted_fields: Iterable[str] | None = None,
+    accepted_label: str = "Accepted fields",
+    include_accepted_on_missing: bool = True,
 ) -> ValueError:
     unsupported: list[str] = []
     missing: list[str] = []
     invalid: list[str] = []
     for err in exc.errors():
         err_type = err.get("type", "")
-        field_name = _format_loc(err.get("loc", ()))
+        loc = err.get("loc", ())
+        field_name = _format_loc(loc)
         if err_type == "extra_forbidden":
             unsupported.append(field_name)
         elif err_type == "missing":
             missing.append(field_name)
         else:
             msg = err.get("msg", "invalid value")
-            invalid.append(f"{field_name} ({msg})" if err.get("loc") else msg)
+            invalid.append(f"{field_name} ({msg})" if loc else msg)
 
     parts: list[str] = []
     if unsupported:
@@ -48,9 +58,11 @@ def _format_validation_error(
     if invalid:
         parts.append(f"invalid field(s): {'; '.join(invalid)}")
     detail = "; ".join(parts) if parts else str(exc)
-    if unsupported and accepted_fields is not None:
+    if accepted_fields is not None and (
+        unsupported or (include_accepted_on_missing and missing)
+    ):
         accepted = ", ".join(sorted(accepted_fields))
-        return ValueError(f"{prefix}: {detail}. Accepted params: {accepted}.")
+        return ValueError(f"{prefix}: {detail}. {accepted_label}: {accepted}.")
     return ValueError(f"{prefix}: {detail}.")
 
 
@@ -408,6 +420,8 @@ def validate_material_params(material_type: str, params: Any) -> dict[str, Any]:
             exc,
             prefix=f"Invalid params for material_type={material_type!r}",
             accepted_fields=model_cls.model_fields,
+            accepted_label="Accepted params",
+            include_accepted_on_missing=False,
         ) from exc
     return validated.model_dump()
 
@@ -431,6 +445,8 @@ def validate_construction_params(construction_type: str, params: Any) -> BaseMod
             exc,
             prefix=f"Invalid params for construction_type={construction_type!r}",
             accepted_fields=model_cls.model_fields,
+            accepted_label="Accepted params",
+            include_accepted_on_missing=False,
         ) from exc
 
 
@@ -459,6 +475,8 @@ def validate_inline_construction_dict(
             exc,
             prefix=f"{field_name} invalid {construction_type} construction",
             accepted_fields=model_cls.model_fields,
+            accepted_label="Accepted params",
+            include_accepted_on_missing=False,
         ) from exc
 
 

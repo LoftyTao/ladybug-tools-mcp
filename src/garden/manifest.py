@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 import json
@@ -15,7 +16,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from garden.paths import resolve_contained_path, windows_path_key
-from ladybug_tools_mcp.contracts import make_garden_target
+from garden.contracts import make_garden_target
 
 
 CURRENT_SCHEMA_VERSION = "1"
@@ -24,6 +25,10 @@ LOCK_ACQUIRE_TIMEOUT_SECONDS = 60.0
 _PROCESS_LOCKS_GUARD = Lock()
 _PROCESS_LOCKS: dict[tuple[int, str], RLock] = {}
 _LOCK_STATE = local()
+
+
+class GardenRevisionConflictError(ValueError):
+    """The authoring snapshot changed while a caller was preparing a write."""
 
 
 def utc_now_iso() -> str:
@@ -282,15 +287,17 @@ class GardenManifest(BaseModel):
         garden_root: Path,
         *,
         staged_writes: Mapping[str, bytes] | None = None,
+        staged_deletes: Sequence[str] = (),
     ) -> Path:
-        """Atomically persist optional staged files and ``garden.json`` under lock."""
+        """Commit staged files and the expected revision, rolling back failed writes."""
         self.validate()
         root = garden_root.expanduser().resolve()
-        resolved_writes: list[tuple[str, Path, bytes]] = []
+        resolved_writes: list[tuple[str, Path, bytes | None]] = []
         seen_keys: set[str] = set()
-        for raw_path, content in (staged_writes or {}).items():
-            if not isinstance(content, bytes):
-                raise TypeError("Garden staged_writes values must be bytes.")
+        writes = staged_writes or {}
+        if any(not isinstance(content, bytes) for content in writes.values()):
+            raise TypeError("Garden staged_writes values must be bytes.")
+        for raw_path in (*writes, *staged_deletes):
             target = resolve_contained_path(root, raw_path, label="Garden staged path")
             rel_posix = target.relative_to(root).as_posix()
             key = windows_path_key(rel_posix)
@@ -301,32 +308,47 @@ class GardenManifest(BaseModel):
             if key in seen_keys:
                 raise ValueError(f"staged_writes contains duplicate path alias: {raw_path}.")
             seen_keys.add(key)
-            resolved_writes.append((rel_posix, target, content))
+            resolved_writes.append((rel_posix, target, writes.get(raw_path)))
         resolved_writes.sort(key=lambda item: item[0])
 
+        manifest_path = root / "garden.json"
         with garden_lock(root):
-            previous_revision = self.revision
-            previous_updated_at = self.updated_at
+            current = GardenManifest.read(root) if manifest_path.is_file() else None
+            if current is not None and current.garden_id != self.garden_id:
+                raise GardenRevisionConflictError("The Garden was replaced. Reopen it before writing.")
+            observed = current.revision if current is not None else 0
+            if observed != self.revision:
+                raise GardenRevisionConflictError(
+                    f"Garden revision changed from {self.revision} to {observed}. "
+                    "Reload the Garden and reapply the requested changes."
+                )
+            # Serialize first. A validation/encoding error must not touch model files.
+            updated_at = utc_now_iso()
+            payload = dict(self.to_dict(), revision=observed + 1, updated_at=updated_at)
+            manifest_bytes = (json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+            undo: list[tuple[Path, bytes | None]] = []
             try:
                 for _, target, content in resolved_writes:
-                    atomic_write_bytes(target, content)
-                self.revision += 1
-                self.updated_at = utc_now_iso()
-                manifest_bytes = (
-                    json.dumps(
-                        self.to_dict(),
-                        indent=2,
-                        ensure_ascii=False,
-                        allow_nan=False,
-                    )
-                    + "\n"
-                ).encode("utf-8")
-                atomic_write_bytes(root / "garden.json", manifest_bytes)
-            except Exception:
-                self.revision = previous_revision
-                self.updated_at = previous_updated_at
+                    original = target.read_bytes() if target.exists() else None
+                    if content is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        atomic_write_bytes(target, content)
+                    undo.append((target, original))
+                atomic_write_bytes(manifest_path, manifest_bytes)
+            except BaseException as error:
+                for target, original in reversed(undo):
+                    try:
+                        if original is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            atomic_write_bytes(target, original)
+                    except OSError as rollback_error:
+                        error.add_note(f"Could not restore {target}: {rollback_error}")
                 raise
-        return root / "garden.json"
+            self.revision = observed + 1
+            self.updated_at = updated_at
+        return manifest_path
 
     def target(self) -> dict[str, str]:
         """Return this Garden's public target."""

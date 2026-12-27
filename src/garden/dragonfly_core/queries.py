@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from dragonfly.model import Model
 
 from garden.dragonfly_core.model_io import load_dragonfly_model, resolve_model_target
-from garden.dragonfly_core.targets import (
-    make_dragonfly_object_target,
-    normalize_dragonfly_object_target,
-)
+from garden.dragonfly_core.search import _iter_dragonfly_objects, _selection
+from garden.dragonfly_core.targets import normalize_dragonfly_object_target
 from garden.manifest import GardenManifest
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 DEFAULT_GEOMETRY_ATTRIBUTES = [
@@ -105,7 +103,6 @@ ATTRIBUTE_OPERATOR_ALIASES = {
     "lte": "lte",
     "<=": "lte",
 }
-ATTRIBUTE_OPERATORS = set(ATTRIBUTE_OPERATOR_ALIASES)
 
 
 def _garden_root(garden_root: str) -> Path:
@@ -141,21 +138,6 @@ def _attribute_value(obj: Any, attribute: str) -> Any:
     if callable(value):
         return None
     return _compact_value(value)
-
-
-def _selection(
-    *,
-    garden_id: str,
-    model_identifier: str,
-    object_targets: list[dict[str, Any]],
-) -> dict[str, Any]:
-    return {
-        "target_type": "dragonfly_selection",
-        "garden_id": garden_id,
-        "domain": "dragonfly",
-        "model_identifier": model_identifier,
-        "object_targets": object_targets,
-    }
 
 
 def _unsupported_attribute_response(
@@ -283,83 +265,6 @@ def _properties(obj: Any, attributes: list[str]) -> dict[str, Any]:
     return values
 
 
-def _iter_model_objects(
-    model: Model,
-    *,
-    garden_id: str,
-    model_identifier: str,
-) -> Iterable[tuple[Any, dict[str, Any], dict[str, str]]]:
-    for building in model.buildings:
-        building_parent: dict[str, str] = {}
-        yield (
-            building,
-            make_dragonfly_object_target(
-                garden_id=garden_id,
-                model_identifier=model_identifier,
-                object_type="building",
-                object_identifier=building.identifier,
-                parent=building_parent,
-            ),
-            building_parent,
-        )
-        for story in building.unique_stories:
-            story_parent = {"building_identifier": building.identifier}
-            yield (
-                story,
-                make_dragonfly_object_target(
-                    garden_id=garden_id,
-                    model_identifier=model_identifier,
-                    object_type="story",
-                    object_identifier=story.identifier,
-                    parent=story_parent,
-                ),
-                story_parent,
-            )
-            for room in story.room_2ds:
-                room_parent = {
-                    "building_identifier": building.identifier,
-                    "story_identifier": story.identifier,
-                }
-                yield (
-                    room,
-                    make_dragonfly_object_target(
-                        garden_id=garden_id,
-                        model_identifier=model_identifier,
-                        object_type="room2d",
-                        object_identifier=room.identifier,
-                        parent=room_parent,
-                    ),
-                    room_parent,
-                )
-    for shade in model.context_shades:
-        shade_parent: dict[str, str] = {}
-        yield (
-            shade,
-            make_dragonfly_object_target(
-                garden_id=garden_id,
-                model_identifier=model_identifier,
-                object_type="context_shade",
-                object_identifier=shade.identifier,
-                parent=shade_parent,
-            ),
-            shade_parent,
-        )
-
-
-def _model_target_from_object_target(
-    manifest: GardenManifest,
-    target: dict[str, Any],
-) -> dict[str, Any] | None:
-    model_identifier = target.get("model_identifier")
-    for candidate in manifest.models:
-        if (
-            candidate.get("domain") == "dragonfly"
-            and candidate.get("model_identifier") == model_identifier
-        ):
-            return candidate
-    return None
-
-
 def _resolve_query_model(
     garden_root_path: Path,
     *,
@@ -375,18 +280,11 @@ def _resolve_query_model(
         return manifest, resolved_model_target, model, None
 
     object_target = normalize_dragonfly_object_target(target)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_model_target = model_target or _model_target_from_object_target(
-        manifest,
-        object_target,
-    )
-    if resolved_model_target is None:
-        raise ValueError(
-            "Dragonfly object target model is not saved in this Garden manifest."
-        )
-    _manifest, resolved_model_target = resolve_model_target(
+    manifest, resolved_model_target = resolve_model_target(
         garden_root_path,
-        resolved_model_target,
+        model_target,
+        object_targets=[object_target],
+        target_labels=["target"],
     )
     model = load_dragonfly_model(garden_root_path, resolved_model_target)
     return manifest, resolved_model_target, model, object_target
@@ -419,7 +317,7 @@ def get_dragonfly_geometry_properties(
     requested_attributes = attributes or DEFAULT_GEOMETRY_ATTRIBUTES
     model_identifier = str(resolved_model_target["model_identifier"])
     matches: list[dict[str, Any]] = []
-    for obj, candidate_target, parent in _iter_model_objects(
+    for obj, candidate_target, parent in _iter_dragonfly_objects(
         model,
         garden_id=manifest.garden_id,
         model_identifier=model_identifier,
@@ -479,7 +377,7 @@ def query_dragonfly_room2ds_by_attribute(
     model = load_dragonfly_model(garden_root_path, resolved_model_target)
     model_identifier = str(resolved_model_target["model_identifier"])
     matches: list[dict[str, Any]] = []
-    for obj, target, parent in _iter_model_objects(
+    for obj, target, parent in _iter_dragonfly_objects(
         model,
         garden_id=manifest.garden_id,
         model_identifier=model_identifier,

@@ -21,7 +21,7 @@ from honeybee.shade import Shade
 from ladybug_geometry.geometry3d.face import Face3D
 from ladybug_geometry.geometry3d.pointvector import Point3D
 
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 from garden.manifest import GardenManifest
 from garden.honeybee_core._schemas import (
     DoorBatchItemSpec,
@@ -475,9 +475,17 @@ def import_honeybee_model_with_postprocess(
 def _load_target_model(
     garden_root: str,
     model_target: dict[str, Any] | None,
+    *,
+    object_targets: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    target_labels: list[str] | None = None,
 ) -> tuple[Path, GardenManifest, dict[str, Any], Model]:
     garden_root_path = _garden_root(garden_root)
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
+    manifest, resolved_model_target = resolve_model_target(
+        garden_root_path,
+        model_target,
+        object_targets=object_targets,
+        target_labels=target_labels,
+    )
     model = load_honeybee_model(garden_root_path, resolved_model_target)
     return garden_root_path, manifest, resolved_model_target, model
 
@@ -1078,9 +1086,31 @@ def create_honeybee_objects_batch(
         raise ValueError("items must be a non-empty list of object specification dicts.")
     validated_items = validate_honeybee_object_batch_items(normalized_type, items)
 
+    host_targets_for_resolution: list[dict[str, Any]] = []
+    host_labels_for_resolution: list[str] = []
+    if normalized_type == "door":
+        for index, item in enumerate(validated_items):
+            assert isinstance(item, DoorBatchItemSpec)
+            item_host = (
+                item.host_target
+                if "host_target" in item.model_fields_set
+                else default_host_target
+            )
+            if item_host is None:
+                raise ValueError(
+                    f"items[{index}] ({item.identifier}): host_target is required for door creation."
+                )
+            host_targets_for_resolution.append(_resolve_object_target_for_model(item_host))
+            host_labels_for_resolution.append(f"items[{index}].host_target")
+    elif default_host_target is not None:
+        host_targets_for_resolution.append(_resolve_object_target_for_model(default_host_target))
+        host_labels_for_resolution.append("host_target")
+
     garden_root_path, manifest, resolved_model_target, model = _load_target_model(
         garden_root,
         model_target,
+        object_targets=host_targets_for_resolution,
+        target_labels=host_labels_for_resolution if host_targets_for_resolution else None,
     )
     working_model = model.duplicate()
     model_identifier = str(resolved_model_target["model_identifier"])
@@ -1223,9 +1253,12 @@ def create_honeybee_aperture(
     postprocess_strategy: str | None = None,
 ) -> dict[str, Any]:
     """Create a Honeybee Aperture on a host Face target."""
+    resolved_host = _resolve_object_target_for_model(host_target)
     garden_root_path, manifest, resolved_model_target, model = _load_target_model(
         garden_root,
         model_target,
+        object_targets=[resolved_host],
+        target_labels=["host_target"],
     )
     model_identifier = str(resolved_model_target["model_identifier"])
     aperture, target, _ = _add_aperture_geometry_in_model(
@@ -1408,12 +1441,14 @@ def create_honeybee_apertures_by_parameters(
             aperture_height=aperture_height,
         )
     object_label = "skylight" if _skylight_mode else "aperture"
+    resolved_host_target = _resolve_object_target_for_model(host_target)
     garden_root_path, manifest, resolved_model_target, model = _load_target_model(
         garden_root,
         model_target,
+        object_targets=[resolved_host_target],
+        target_labels=["host_target"],
     )
     model_identifier = str(resolved_model_target["model_identifier"])
-    resolved_host_target = _resolve_object_target_for_model(host_target)
     host = ensure_face_host(find_object(model, resolved_host_target))
     used_model_ids = _model_object_identifiers(model)
 
@@ -1597,6 +1632,7 @@ def _guide_surfaces_on_host(
     parent: dict[str, Any],
     used_model_ids: set[str],
     allow_disambiguate: bool,
+    include_host_identifier: bool = True,
 ) -> tuple[list[Aperture], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     angle_tolerance_radians = math.radians(angle_tolerance)
     known_subfaces = [*host.apertures, *host.doors]
@@ -1609,6 +1645,16 @@ def _guide_surfaces_on_host(
     reused_targets: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
+    def _skip(index: int, reason: str, message: str) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "guide_surface_index": index,
+            "reason": reason,
+            "message": message,
+        }
+        if include_host_identifier:
+            entry["host_identifier"] = host.identifier
+        return entry
+
     for index, guide_surface in enumerate(guide_surfaces):
         try:
             guide_geometry = face3d_from_dict(_normalize_face3d_dict(guide_surface))
@@ -1616,12 +1662,7 @@ def _guide_surfaces_on_host(
             validate_honeybee_aperture(guide_aperture)
         except Exception as exc:
             skipped.append(
-                {
-                    "guide_surface_index": index,
-                    "host_identifier": host.identifier,
-                    "reason": "invalid_geometry",
-                    "message": f"Could not read guide surface: {exc}",
-                }
+                _skip(index, "invalid_geometry", f"Could not read guide surface: {exc}")
             )
             continue
 
@@ -1638,15 +1679,12 @@ def _guide_surfaces_on_host(
                 else "outside_tolerance"
             )
             skipped.append(
-                {
-                    "guide_surface_index": index,
-                    "host_identifier": host.identifier,
-                    "reason": reason,
-                    "message": (
-                        "Guide surface is not coplanar with the host Face within the "
-                        f"{tolerance} geometry tolerance."
-                    ),
-                }
+                _skip(
+                    index,
+                    reason,
+                    "Guide surface is not coplanar with the host Face within the "
+                    f"{tolerance} geometry tolerance.",
+                )
             )
             continue
 
@@ -1660,23 +1698,21 @@ def _guide_surfaces_on_host(
             )
         except Exception as exc:
             skipped.append(
-                {
-                    "guide_surface_index": index,
-                    "host_identifier": host.identifier,
-                    "reason": "projection_failed",
-                    "message": f"Honeybee SDK could not project the guide surface: {exc}.",
-                }
+                _skip(
+                    index,
+                    "projection_failed",
+                    f"Honeybee SDK could not project the guide surface: {exc}.",
+                )
             )
             continue
 
         if len(test_host.apertures) != before_count + 1:
             skipped.append(
-                {
-                    "guide_surface_index": index,
-                    "host_identifier": host.identifier,
-                    "reason": "projection_failed",
-                    "message": "Honeybee SDK could not project the guide surface onto the host Face.",
-                }
+                _skip(
+                    index,
+                    "projection_failed",
+                    "Honeybee SDK could not project the guide surface onto the host Face.",
+                )
             )
             continue
 
@@ -1687,12 +1723,11 @@ def _guide_surfaces_on_host(
             angle_tolerance_radians,
         ):
             skipped.append(
-                {
-                    "guide_surface_index": index,
-                    "host_identifier": host.identifier,
-                    "reason": "outside_host_face",
-                    "message": "Projected guide surface is not fully inside the host Face.",
-                }
+                _skip(
+                    index,
+                    "outside_host_face",
+                    "Projected guide surface is not fully inside the host Face.",
+                )
             )
             continue
 
@@ -1725,15 +1760,12 @@ def _guide_surfaces_on_host(
             for subface in known_subfaces
         ):
             skipped.append(
-                {
-                    "guide_surface_index": index,
-                    "host_identifier": host.identifier,
-                    "reason": "overlaps_existing_subface",
-                    "message": (
-                        "Projected guide surface overlaps an existing Aperture, Door, "
-                        "or another guide surface."
-                    ),
-                }
+                _skip(
+                    index,
+                    "overlaps_existing_subface",
+                    "Projected guide surface overlaps an existing Aperture, Door, "
+                    "or another guide surface.",
+                )
             )
             continue
 
@@ -1746,12 +1778,11 @@ def _guide_surfaces_on_host(
             identifier = f"{prefix}_{counter}"[:100]
         if identifier in used_model_ids:
             skipped.append(
-                {
-                    "guide_surface_index": index,
-                    "host_identifier": host.identifier,
-                    "reason": "duplicate_identifier",
-                    "message": f"Honeybee object identifier already exists: {identifier}.",
-                }
+                _skip(
+                    index,
+                    "duplicate_identifier",
+                    f"Honeybee object identifier already exists: {identifier}.",
+                )
             )
             continue
 
@@ -1759,12 +1790,11 @@ def _guide_surfaces_on_host(
             validate_face_sub_faces(test_host)
         except Exception as exc:
             skipped.append(
-                {
-                    "guide_surface_index": index,
-                    "host_identifier": host.identifier,
-                    "reason": "invalid_subface",
-                    "message": f"Projected guide surface failed Honeybee validation: {exc}",
-                }
+                _skip(
+                    index,
+                    "invalid_subface",
+                    f"Projected guide surface failed Honeybee validation: {exc}",
+                )
             )
             continue
 
@@ -1838,9 +1868,23 @@ def create_honeybee_apertures_batch(
             expected_mode=mode,
         )
 
+    batch_hosts: list[dict[str, Any]] = []
+    batch_host_labels: list[str] = []
+    for index, spec in enumerate(specs):
+        raw_host = spec.get("host_target")
+        if raw_host is None:
+            raise ValueError(f"Batch entry [{index}] is missing host_target.")
+        try:
+            batch_hosts.append(_resolve_object_target_for_model(raw_host))
+        except Exception as exc:
+            raise ValueError(f"Batch entry [{index}] invalid host_target: {exc}") from exc
+        batch_host_labels.append(f"host_target[{index}]")
+
     garden_root_path, manifest, resolved_model_target, model = _load_target_model(
         garden_root,
         model_target,
+        object_targets=batch_hosts,
+        target_labels=batch_host_labels,
     )
     working_model = model.duplicate()
     model_identifier = str(resolved_model_target["model_identifier"])
@@ -2094,9 +2138,12 @@ def create_honeybee_shades_by_parameters(
     postprocess_strategy: str | None = None,
 ) -> dict[str, Any]:
     """Create Honeybee Shades on a Face or Aperture with SDK parameter methods."""
+    resolved_host = _resolve_object_target_for_model(host_target)
     garden_root_path, manifest, resolved_model_target, model = _load_target_model(
         garden_root,
         model_target,
+        object_targets=[resolved_host],
+        target_labels=["host_target"],
     )
     model_identifier = str(resolved_model_target["model_identifier"])
     created_shades, targets, resolved_host_target, host = _add_shades_by_parameters_in_model(
@@ -2183,9 +2230,48 @@ def create_honeybee_shades_batch(
     if host_targets is None and items is None:
         raise ValueError("Batch shade creation requires host_targets or items.")
 
+    shade_batch_hosts: list[dict[str, Any]] = []
+    shade_batch_labels: list[str] = []
+    if mode == "geometry":
+        if items is None or not isinstance(items, list) or not items:
+            raise ValueError(
+                "mode='geometry' batch creation requires a non-empty items list with identifier and geometry."
+            )
+        geometry_specs = validate_honeybee_shade_batch_items(
+            items,
+            default_host_target=host_target,
+        )
+        for index, spec in enumerate(geometry_specs):
+            raw_h = spec.get("host_target", host_target)
+            if raw_h is not None:
+                shade_batch_hosts.append(_resolve_object_target_for_model(raw_h))
+                shade_batch_labels.append(f"items[{index}].host_target")
+    else:
+        if host_targets is not None:
+            if not isinstance(host_targets, list) or not host_targets:
+                raise ValueError("host_targets must be a non-empty list.")
+            specs = validate_honeybee_shade_batch_items(
+                [{"host_target": ht} for ht in host_targets]
+            )
+        else:
+            if not isinstance(items, list) or not items:
+                raise ValueError("items must be a non-empty list.")
+            specs = validate_honeybee_shade_batch_items(
+                items,
+                default_host_target=host_target,
+            )
+        for index, spec in enumerate(specs):
+            raw_h = spec.get("host_target")
+            if raw_h is None:
+                raise ValueError(f"Batch entry [{index}] is missing host_target.")
+            shade_batch_hosts.append(_resolve_object_target_for_model(raw_h))
+            shade_batch_labels.append(f"host_target[{index}]")
+
     garden_root_path, manifest, resolved_model_target, model = _load_target_model(
         garden_root,
         model_target,
+        object_targets=shade_batch_hosts,
+        target_labels=shade_batch_labels if shade_batch_hosts else None,
     )
     working_model = model.duplicate()
     model_identifier = str(resolved_model_target["model_identifier"])
@@ -2196,14 +2282,6 @@ def create_honeybee_shades_batch(
     object_summaries: list[dict[str, Any]] = []
 
     if mode == "geometry":
-        if items is None or not isinstance(items, list) or not items:
-            raise ValueError(
-                "mode='geometry' batch creation requires a non-empty items list with identifier and geometry."
-            )
-        geometry_specs = validate_honeybee_shade_batch_items(
-            items,
-            default_host_target=host_target,
-        )
         for index, spec in enumerate(geometry_specs):
             item_id = spec.get("identifier")
             item_geom = spec.get("geometry")
@@ -2228,20 +2306,6 @@ def create_honeybee_shades_batch(
             created_targets.append(target)
             object_summaries.append(object_summary(target, shade.to_dict()))
     else:
-        if host_targets is not None:
-            if not isinstance(host_targets, list) or not host_targets:
-                raise ValueError("host_targets must be a non-empty list.")
-            specs = validate_honeybee_shade_batch_items(
-                [{"host_target": ht} for ht in host_targets]
-            )
-        else:
-            if not isinstance(items, list) or not items:
-                raise ValueError("items must be a non-empty list.")
-            specs = validate_honeybee_shade_batch_items(
-                items,
-                default_host_target=host_target,
-            )
-
         for index, spec in enumerate(specs):
             raw_host = spec.get("host_target")
             if raw_host is None:
@@ -2338,9 +2402,12 @@ def create_honeybee_door(
     postprocess_strategy: str | None = None,
 ) -> dict[str, Any]:
     """Create a Honeybee Door on a host Face target."""
+    resolved_host = _resolve_object_target_for_model(host_target)
     garden_root_path, manifest, resolved_model_target, model = _load_target_model(
         garden_root,
         model_target,
+        object_targets=[resolved_host],
+        target_labels=["host_target"],
     )
     model_identifier = str(resolved_model_target["model_identifier"])
     door, target, adjacent_target, created_doors, resolved_host_target = _add_door_in_model(
@@ -2579,9 +2646,16 @@ def create_honeybee_shade(
     postprocess_strategy: str | None = None,
 ) -> dict[str, Any]:
     """Create a Honeybee Shade as orphaned or attached to a host object."""
+    resolved_hosts = (
+        [_resolve_object_target_for_model(host_target)]
+        if host_target is not None
+        else []
+    )
     garden_root_path, manifest, resolved_model_target, model = _load_target_model(
         garden_root,
         model_target,
+        object_targets=resolved_hosts,
+        target_labels=["host_target"] if resolved_hosts else None,
     )
     model_identifier = str(resolved_model_target["model_identifier"])
     shade, target = _add_shade_geometry_in_model(

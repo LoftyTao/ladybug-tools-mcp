@@ -12,13 +12,13 @@ from honeybee.model import Model
 from honeybee.room import Room
 from honeybee.shade import Shade
 
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 from garden.honeybee_core.geometry import (
     plane_from_dict,
     point3d_from_dict,
     vector3d_from_dict,
 )
-from garden.honeybee_core.locate import find_object
+from garden.honeybee_core.locate import HoneybeeModelObjectIndex, find_object
 from garden.honeybee_core.model_io import (
     load_honeybee_model,
     resolve_model_target,
@@ -46,104 +46,6 @@ def _normalize_xyz_dict(value: Any, *, field_name: str) -> dict[str, Any]:
     if isinstance(value, dict):
         return value
     raise ValueError(f"{field_name} must be a dict or [x, y, z] list.")
-
-
-def move_object(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    vector: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Move a Honeybee model object along a Vector3D."""
-    vec = vector3d_from_dict(_normalize_xyz_dict(vector, field_name="vector"))
-    return _transform_object(
-        garden_root=garden_root,
-        target=target,
-        model_target=model_target,
-        operation="move_object",
-        operation_details={"vector": vector},
-        apply=lambda obj: obj.move(vec),
-        postprocess_strategy=postprocess_strategy,
-    )
-
-
-def rotate_object(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    axis: dict[str, Any],
-    angle_degrees: float,
-    origin: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Rotate a Honeybee model object around an axis and origin."""
-    axis_vec = vector3d_from_dict(_normalize_xyz_dict(axis, field_name="axis"))
-    origin_pt = point3d_from_dict(_normalize_xyz_dict(origin, field_name="origin"))
-    return _transform_object(
-        garden_root=garden_root,
-        target=target,
-        model_target=model_target,
-        operation="rotate_object",
-        operation_details={
-            "axis": axis,
-            "angle_degrees": angle_degrees,
-            "origin": origin,
-        },
-        apply=lambda obj: obj.rotate(axis_vec, float(angle_degrees), origin_pt),
-        postprocess_strategy=postprocess_strategy,
-    )
-
-
-def scale_object(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    factor: float,
-    origin: dict[str, Any] | None = None,
-    model_target: dict[str, Any] | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Scale a Honeybee model object from an optional origin point."""
-    if factor <= 0:
-        raise ValueError("factor must be greater than 0.")
-    parsed_origin = (
-        point3d_from_dict(_normalize_xyz_dict(origin, field_name="origin"))
-        if origin is not None
-        else None
-    )
-    return _transform_object(
-        garden_root=garden_root,
-        target=target,
-        model_target=model_target,
-        operation="scale_object",
-        operation_details={"factor": factor, "origin": origin},
-        apply=lambda obj: obj.scale(float(factor), parsed_origin),
-        postprocess_strategy=postprocess_strategy,
-    )
-
-
-def mirror_object(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    plane: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Mirror a Honeybee model object by reflecting it across a Plane."""
-    parsed_plane = plane_from_dict(plane)
-    return _transform_object(
-        garden_root=garden_root,
-        target=target,
-        model_target=model_target,
-        operation="mirror_object",
-        operation_details={"plane": plane},
-        apply=lambda obj: obj.reflect(parsed_plane),
-        postprocess_strategy=postprocess_strategy,
-    )
 
 
 def transform_objects(
@@ -228,8 +130,10 @@ def transform_objects(
         raise ValueError("targets must be a non-empty list of Honeybee typed targets.")
 
     normalized_targets: list[dict[str, Any]] = []
+    model_targets_in_batch: list[tuple[str, dict[str, Any]]] = []
+    object_targets_in_batch: list[dict[str, Any]] = []
+    object_target_labels: list[str] = []
     seen_keys: set[tuple[str, str, str]] = set()
-    explicit_model_target = model_target
     for index, raw_target in enumerate(targets):
         try:
             norm = normalize_honeybee_target(raw_target)
@@ -239,12 +143,11 @@ def transform_objects(
             ) from exc
         t_type = str(norm.get("target_type"))
         if t_type == "honeybee_model":
-            if explicit_model_target is None:
-                explicit_model_target = norm
-            elif norm.get("model_identifier") != explicit_model_target.get("model_identifier"):
-                raise ValueError("targets identify different Honeybee models.")
+            model_targets_in_batch.append((f"targets[{index}]", norm))
             key = ("model", str(norm.get("model_identifier")), "")
         else:
+            object_targets_in_batch.append(norm)
+            object_target_labels.append(f"targets[{index}]")
             key = (
                 "object",
                 str(norm.get("object_type")),
@@ -256,24 +159,47 @@ def transform_objects(
         normalized_targets.append(norm)
 
     garden_root_path = Path(garden_root).expanduser().resolve()
+    effective_model_target = model_target
+    manifest = None
+    resolved_model_target: dict[str, Any] | None = None
+    if effective_model_target is not None:
+        manifest, resolved_model_target = resolve_model_target(
+            garden_root_path,
+            effective_model_target,
+        )
+    for label, batch_model_target in model_targets_in_batch:
+        manifest, resolved_batch_model = resolve_model_target(
+            garden_root_path,
+            batch_model_target,
+            manifest=manifest,
+        )
+        if resolved_model_target is None:
+            resolved_model_target = resolved_batch_model
+        elif resolved_batch_model != resolved_model_target:
+            raise ValueError(f"{label} identifies a different Honeybee model.")
+
     manifest, resolved_model_target = resolve_model_target(
         garden_root_path,
-        explicit_model_target,
+        resolved_model_target,
+        object_targets=object_targets_in_batch,
+        target_labels=object_target_labels if object_targets_in_batch else None,
+        manifest=manifest,
     )
     expected_model_id = str(resolved_model_target["model_identifier"])
-    for index, norm in enumerate(normalized_targets):
-        if norm.get("garden_id") and norm.get("garden_id") != manifest.garden_id:
-            raise ValueError(f"targets[{index}] belongs to a different Garden.")
-        if norm.get("model_identifier") != expected_model_id:
-            raise ValueError(
-                f"targets[{index}] belongs to Honeybee model "
-                f"{norm.get('model_identifier')!r}, expected {expected_model_id!r}."
-            )
 
     model = load_honeybee_model(garden_root_path, resolved_model_target)
     working_model = model.duplicate()
+    working_index = HoneybeeModelObjectIndex(working_model)
     resolved_pairs: list[tuple[dict[str, Any], Transformable]] = [
-        (norm, _resolve_transform_target(working_model, norm, resolved_model_target))
+        (
+            norm,
+            _resolve_transform_target(
+                working_model,
+                norm,
+                resolved_model_target,
+                index=working_index,
+            ),
+        )
         for norm in normalized_targets
     ]
     for _, obj in resolved_pairs:
@@ -370,10 +296,27 @@ def _transform_object(
 ) -> dict[str, Any]:
     target = normalize_honeybee_target(target)
     garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(
-        garden_root_path,
-        _model_target_from_target(target) or model_target,
-    )
+    model_from_target = _model_target_from_target(target)
+    if model_from_target is not None:
+        manifest, resolved_model_target = resolve_model_target(
+            garden_root_path,
+            model_from_target,
+        )
+        if model_target is not None:
+            _, explicit_resolved = resolve_model_target(
+                garden_root_path,
+                model_target,
+                manifest=manifest,
+            )
+            if explicit_resolved != resolved_model_target:
+                raise ValueError("target and model_target identify different Honeybee models.")
+    else:
+        manifest, resolved_model_target = resolve_model_target(
+            garden_root_path,
+            model_target,
+            object_targets=[target],
+            target_labels=["target"],
+        )
     model = load_honeybee_model(garden_root_path, resolved_model_target)
     obj = _resolve_transform_target(model, target, resolved_model_target)
     apply(obj)
@@ -435,6 +378,8 @@ def _resolve_transform_target(
     model: Model,
     target: dict[str, Any],
     model_target: dict[str, Any],
+    *,
+    index: HoneybeeModelObjectIndex | None = None,
 ) -> Transformable:
     if target.get("target_type") == "honeybee_model" and target.get("domain") == "honeybee":
         if target.get("model_identifier") != model_target.get("model_identifier"):
@@ -442,7 +387,7 @@ def _resolve_transform_target(
         return model
     if target.get("target_type") != "honeybee_object":
         raise ValueError("target must be a Honeybee model target or Honeybee object typed target.")
-    obj = find_object(model, target)
+    obj = find_object(model, target, index=index)
     if not isinstance(obj, (Room, Face, Aperture, Door, Shade)):
         raise ValueError("target does not resolve to a transformable Honeybee object.")
     return obj

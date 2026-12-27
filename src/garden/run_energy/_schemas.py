@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from garden.energy._schemas import _coerce_mapping, _format_validation_error
 
 
 SimulationParameterMode = Literal[
@@ -81,53 +82,6 @@ def normalize_reporting_frequency(value: Any) -> str:
             f"Unsupported reporting_frequency: {value!r}. Allowed: {allowed}."
         )
     return canonical
-
-
-def _format_loc(loc: tuple[Any, ...]) -> str:
-    return ".".join(str(part) for part in loc) if loc else "input"
-
-
-def _format_validation_error(
-    exc: ValidationError,
-    *,
-    prefix: str,
-    accepted_fields: Iterable[str] | None = None,
-) -> ValueError:
-    unsupported: list[str] = []
-    missing: list[str] = []
-    invalid: list[str] = []
-    for err in exc.errors():
-        err_type = err.get("type", "")
-        loc = err.get("loc", ())
-        field_name = _format_loc(loc)
-        if err_type == "extra_forbidden":
-            unsupported.append(field_name)
-        elif err_type == "missing":
-            missing.append(field_name)
-        else:
-            msg = err.get("msg", "invalid value")
-            invalid.append(f"{field_name} ({msg})" if loc else msg)
-
-    parts: list[str] = []
-    if unsupported:
-        parts.append(f"unsupported field(s): {', '.join(sorted(set(unsupported)))}")
-    if missing:
-        parts.append(f"missing required field(s): {', '.join(missing)}")
-    if invalid:
-        parts.append(f"invalid field(s): {'; '.join(invalid)}")
-    detail = "; ".join(parts) if parts else str(exc)
-    if accepted_fields is not None and (unsupported or missing):
-        accepted = ", ".join(sorted(accepted_fields))
-        return ValueError(f"{prefix}: {detail}. Accepted fields: {accepted}.")
-    return ValueError(f"{prefix}: {detail}.")
-
-
-def _coerce_mapping(value: Any, *, field_name: str) -> dict[str, Any]:
-    if isinstance(value, BaseModel):
-        return value.model_dump(exclude_unset=True)
-    if isinstance(value, dict):
-        return dict(value)
-    raise ValueError(f"{field_name} must be a dictionary.")
 
 
 class DaylightSavingTimeInput(BaseModel):

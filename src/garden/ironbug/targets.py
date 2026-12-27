@@ -35,17 +35,6 @@ def _validate_dict_model(model_cls: type[_TModel], value: Any, error_message: st
         raise ValueError(error_message) from exc
 
 
-def is_ironbug_model_target(value: Any) -> bool:
-    """Return whether a value is an Ironbug system target."""
-    if not isinstance(value, dict):
-        return False
-    try:
-        IronbugModelTarget.model_validate(value)
-    except ValidationError:
-        return False
-    return True
-
-
 def make_ironbug_model_target(
     *,
     garden_id: str,

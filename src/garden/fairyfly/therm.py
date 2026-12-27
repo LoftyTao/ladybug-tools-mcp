@@ -33,6 +33,7 @@ from garden.background import submit_worker_process
 from garden.fairyfly.availability import therm_engine_config
 from garden.fairyfly.mesher import gmsh_mesh_to_xml, mesh_thmz_in_place, thmz_has_mesh
 from garden.fairyfly.model import (
+    _point_to_segment_distance_3d,
     inspect_fairyfly_model_geometry,
     load_fairyfly_model,
     resolve_model_target,
@@ -45,7 +46,7 @@ from garden.paths import (
     to_posix_relative,
 )
 from garden.run_ledger import RunLedger, RunManager
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 
 FAIRYFLY_THERM_RECIPE = "therm"
 FAIRYFLY_THMZ_TARGET_TYPE = "fairyfly_thmz"
@@ -55,7 +56,6 @@ FAIRYFLY_THERM_DOMAIN = "fairyfly"
 FAIRYFLY_THERM_RESULT_ARTIFACT_TYPE = "fairyfly_therm_result"
 
 FAIRYFLY_THERM_RUNS_DIR = Path("runs") / "fairyfly_therm"
-FAIRYFLY_THERM_INDEX = FAIRYFLY_THERM_RUNS_DIR / "index.json"
 RESULTS_DIR = Path("artifacts") / "fairyfly" / "results"
 
 _DATA_TYPE_ATTRS = {
@@ -219,22 +219,6 @@ def make_fairyfly_u_factor_result_target(garden_id: str, run_id: str, path: str)
         data_type="u_factors",
         path=path,
     )
-
-
-def normalize_fairyfly_therm_run_target(value: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize a Fairyfly THERM run target."""
-    if not isinstance(value, dict):
-        raise ValueError("Fairyfly THERM run target must be a dictionary.")
-    if value.get("target_type") != FAIRYFLY_THERM_RUN_TARGET_TYPE:
-        raise ValueError("run_target must have target_type 'fairyfly_therm_run'.")
-    if value.get("domain") != FAIRYFLY_THERM_DOMAIN:
-        raise ValueError("run_target must reference domain 'fairyfly'.")
-    if value.get("recipe") != FAIRYFLY_THERM_RECIPE:
-        raise ValueError("run_target must reference recipe 'therm'.")
-    run_id = value.get("run_id")
-    if not isinstance(run_id, str) or not run_id:
-        raise ValueError("run_target requires run_id.")
-    return dict(value)
 
 
 def _register_artifact(
@@ -1140,48 +1124,6 @@ def start_fairyfly_therm_run(
     )
 
 
-def get_fairyfly_therm_run(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """Get one Fairyfly THERM run record."""
-    garden_root_path = require_garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_run_id = _THERM_RUNS.resolve_run_id(run_target, run_id)
-    record = _THERM_RUNS.public_run(_THERM_RUNS.require(garden_root_path, resolved_run_id))
-    return _run_response(
-        garden_root=garden_root_path,
-        manifest=manifest,
-        record=record,
-        message=f"Fairyfly THERM run returned: {resolved_run_id}",
-        report_status="ok" if record.get("status") != "blocked" else "blocked",
-    )
-
-
-def list_fairyfly_therm_runs(
-    *,
-    garden_root: str,
-    status: str | None = None,
-) -> dict[str, Any]:
-    """List Fairyfly THERM runs registered in a Garden."""
-    garden_root_path = require_garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    records = [_THERM_RUNS.public_run(record) for record in _THERM_RUNS.list(garden_root_path)]
-    if status:
-        records = [record for record in records if record.get("status") == status]
-    return {
-        "matches": records,
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "count": len(records),
-            "status": status or "all",
-        },
-        "report": make_report(status="ok", message=f"Found {len(records)} Fairyfly THERM run(s)."),
-    }
-
-
 def _stats(values: list[float]) -> dict[str, Any]:
     if not values:
         return {"value_count": 0, "minimum": None, "maximum": None, "mean": None}
@@ -1332,8 +1274,7 @@ def _resolve_thmz_path(
         )
     if run_target is None and not run_id:
         raise ValueError("Provide thmz_target, run_target, or run_id.")
-    resolved_run_id = _THERM_RUNS.resolve_run_id(run_target, run_id)
-    record = _THERM_RUNS.require(garden_root, resolved_run_id)
+    resolved_run_id, record = _THERM_RUNS.resolve_record(garden_root, run_target, run_id, garden_id=manifest.garden_id)
     thmz_ref = record.get("thmz_target")
     if not isinstance(thmz_ref, dict):
         raise ValueError("Fairyfly run record requires a thmz_target.")
@@ -1556,20 +1497,6 @@ def read_fairyfly_therm_result(
     return response
 
 
-def _point_to_segment_distance_3d(pt: Any, seg: Any) -> float:
-    ax, ay, az = float(seg.p.x), float(seg.p.y), float(seg.p.z)
-    vx, vy, vz = float(seg.v.x), float(seg.v.y), float(seg.v.z)
-    px, py, pz = float(pt.x) - ax, float(pt.y) - ay, float(pt.z) - az
-    len_sq = vx * vx + vy * vy + vz * vz
-    if len_sq <= 1e-18:
-        return (px * px + py * py + pz * pz) ** 0.5
-    t = max(0.0, min(1.0, (px * vx + py * vy + pz * vz) / len_sq))
-    dx = px - t * vx
-    dy = py - t * vy
-    dz = pz - t * vz
-    return (dx * dx + dy * dy + dz * dz) ** 0.5
-
-
 def _load_optional_model_for_run(
     *,
     garden_root: Path,
@@ -1579,8 +1506,7 @@ def _load_optional_model_for_run(
 ) -> Any | None:
     resolved_target = model_target
     if resolved_target is None and (run_target is not None or run_id):
-        resolved_run_id = _THERM_RUNS.resolve_run_id(run_target, run_id)
-        record = _THERM_RUNS.require(garden_root, resolved_run_id)
+        _, record = _THERM_RUNS.resolve_record(garden_root, run_target, run_id)
         if isinstance(record.get("model_target"), dict):
             resolved_target = record["model_target"]
     if resolved_target is None:

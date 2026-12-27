@@ -27,15 +27,13 @@ from ladybug_geometry.geometry2d.pointvector import Point2D
 from garden.model_io import (
     load_typed_object,
     load_typed_objects,
-    make_typed_object_target,
-    normalize_typed_object_target,
     points2d_polygon,
     points2d_polyline,
     points3d_list,
     save_typed_object,
 )
 from garden.paths import require_garden_root, resolve_existing_garden_path
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 DES_OBJECT_TARGET_TYPE = "dragonfly_des_object"
 DES_DOMAIN = "dragonfly_des"
@@ -59,42 +57,6 @@ KIND_TO_CLASS = {
     "ghe_thermal_loop": GHEThermalLoop,
 }
 DES_OBJECT_KINDS = set(KIND_TO_CLASS)
-
-
-def make_des_object_target(
-    *,
-    garden_id: str,
-    kind: str,
-    identifier: str,
-    path: str,
-) -> dict[str, Any]:
-    """Build a Dragonfly DES object target."""
-    return make_typed_object_target(
-        target_type=DES_OBJECT_TARGET_TYPE,
-        domain=DES_DOMAIN,
-        garden_id=garden_id,
-        kind=kind,
-        identifier=identifier,
-        path=path,
-        allowed_kinds=DES_OBJECT_KINDS,
-        domain_label=DES_DOMAIN_LABEL,
-    )
-
-
-def normalize_des_object_target(
-    value: Any,
-    *,
-    expected_kind: str | None = None,
-) -> dict[str, Any]:
-    """Validate one Dragonfly DES object target dict."""
-    return normalize_typed_object_target(
-        value,
-        target_type=DES_OBJECT_TARGET_TYPE,
-        domain=DES_DOMAIN,
-        allowed_kinds=DES_OBJECT_KINDS,
-        domain_label=DES_DOMAIN_LABEL,
-        expected_kind=expected_kind,
-    )
 
 
 def save_des_object(

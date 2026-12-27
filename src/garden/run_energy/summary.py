@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from honeybee_energy.result.generation import (
     generation_summary_from_sql,
 )
 from honeybee_energy.result.loadbalance import LoadBalance
+from ladybug.sql import SQLiteResult
 
 from garden.manifest import GardenManifest
 from garden.paths import to_posix_relative
@@ -23,8 +25,7 @@ from garden.run_energy.annual import (
     _absolute_output_path,
     _energy_run_result_evidence,
     _outputs_map,
-    _run_id_from_target_or_value,
-    _run_record_by_id,
+    _ENERGY_RUNS,
 )
 from garden.run_energy.results import (
     _available_output_infos,
@@ -34,7 +35,15 @@ from garden.run_energy.results import (
     _resolve_run_output_file,
     _sql_result,
 )
-from ladybug_tools_mcp.contracts import make_report
+from garden.run_energy.units import (
+    eui_source_units,
+    infer_unit_system_from_units,
+    load_balance_area_unit,
+    normalize_unit_system_preference,
+    plan_conversion,
+    resolve_eui_unit_system,
+)
+from garden.contracts import make_report
 
 SUMMARY_KINDS = {
     "energy_use",
@@ -90,12 +99,14 @@ _LOAD_ALLOWLISTS: dict[str, tuple[tuple[str, ...], ...]] = {
     "lighting": (
         (
             "Zone Lights Electricity Energy",
+            "Zone Lights Electric Energy",
             "Zone Lights Total Heating Energy",
         ),
     ),
     "equipment": (
         (
             "Zone Electric Equipment Electricity Energy",
+            "Zone Electric Equipment Electric Energy",
             "Zone Electric Equipment Total Heating Energy",
         ),
         (
@@ -144,10 +155,6 @@ _PEAK_ENERGY_CANDIDATES = {
         "Zone Ideal Loads Zone Total Cooling Energy",
     ),
 }
-_ENERGY_UNITS = {"wh": ("Wh", 0.001), "kwh": ("kWh", 1), "mwh": ("MWh", 1000)}
-_POWER_UNITS = {"w": ("W", 1), "kw": ("kW", 1000)}
-
-
 def _kind(value: str) -> str:
     result = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
     if result not in SUMMARY_KINDS:
@@ -206,57 +213,100 @@ def _dedupe_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def _convert(value: float, source_unit: str, preference: str | None) -> tuple[float, str, dict[str, Any], str | None]:
-    source_key = source_unit.strip().lower().replace(" ", "")
-    if not preference:
-        return value, source_unit, {"source_unit": source_unit, "target_unit": source_unit, "factor": 1.0}, None
-    preference_key = preference.strip().lower().replace(" ", "")
-    eui = "/m" in source_key or "/ft" in source_key
-    units = _ENERGY_UNITS if eui or source_key in _ENERGY_UNITS else _POWER_UNITS if source_key in _POWER_UNITS else {}
-    if eui:
-        source_key = source_key.split("/", 1)[0]
-        target_key = preference_key.split("/", 1)[0]
-        target_info = _ENERGY_UNITS.get(target_key)
-        if target_info:
-            target_unit = f"{target_info[0]}/m²·yr"
+def _append_warning(warnings: list[str], warning: str | None) -> None:
+    if warning and warning not in warnings:
+        warnings.append(warning)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _finite_numeric(collection: Any) -> tuple[list[float], int]:
+    if isinstance(collection, (int, float)) and not isinstance(collection, bool):
+        val = float(collection)
+        return ([val], 0) if math.isfinite(val) else ([], 1)
+    raw_values = list(getattr(collection, "values", []) or [])
+    nums: list[float] = []
+    missing = 0
+    for value in raw_values:
+        if _is_finite_number(value):
+            nums.append(float(value))
         else:
-            target_unit = ""
-    else:
-        target_info = units.get(preference_key)
-        target_unit = target_info[0] if target_info else ""
-    source_info = units.get(source_key)
-    if not source_info or not target_info:
-        return (
-            value,
-            source_unit,
-            {"source_unit": source_unit, "target_unit": source_unit, "factor": 1.0},
-            f"Unit preference {preference!r} cannot convert source unit {source_unit!r}; source unit retained.",
-        )
-    factor = source_info[1] / target_info[1]
-    return value * factor, target_unit, {
-        "source_unit": source_unit,
-        "target_unit": target_unit,
-        "factor": factor,
-    }, None
+            missing += 1
+    return nums, missing
 
 
-def _numeric(collection: Any) -> list[float]:
-    if isinstance(collection, (int, float)) and not isinstance(collection, bool):
-        return [float(collection)]
-    return [
-        float(value)
-        for value in list(getattr(collection, "values", []) or [])
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-    ]
+def _month_int(item: Any) -> int | None:
+    if isinstance(item, int) and not isinstance(item, bool) and 1 <= item <= 12:
+        return item
+    month = getattr(item, "month", None)
+    if isinstance(month, int) and not isinstance(month, bool) and 1 <= month <= 12:
+        return month
+    return None
 
 
-def _monthly(collection: Any) -> list[float]:
-    if isinstance(collection, (int, float)) and not isinstance(collection, bool):
-        return []
+def _monthly_by_month(collection: Any) -> tuple[dict[int, float], int]:
+    if isinstance(collection, (int, float)) or isinstance(collection, bool):
+        return {}, 0
+    raw_values = list(getattr(collection, "values", []) or [])
+    if not raw_values:
+        return {}, 0
+
     if "monthly" in type(collection).__name__.lower():
-        return _numeric(collection)
-    method = getattr(collection, "total_monthly", None)
-    return _numeric(method()) if callable(method) else []
+        datetimes = list(getattr(collection, "datetimes", []) or [])
+        months = [_month_int(dt) for dt in datetimes]
+        if len(months) != len(raw_values) or any(m is None for m in months):
+            header = getattr(collection, "header", None)
+            ap = getattr(header, "analysis_period", None) if header is not None else None
+            ap_months = [int(m) for m in (getattr(ap, "months_int", None) or ())]
+            if len(ap_months) == len(raw_values):
+                months = ap_months
+            else:
+                months = [index + 1 for index in range(len(raw_values))]
+        totals: dict[int, float] = {}
+        missing = 0
+        for month, value in zip(months, raw_values):
+            if month is None:
+                continue
+            if _is_finite_number(value):
+                totals[month] = totals.get(month, 0.0) + float(value)
+            else:
+                missing += 1
+        return totals, missing
+
+    _, raw_missing = _finite_numeric(collection)
+    if raw_missing == 0:
+        method = getattr(collection, "total_monthly", None)
+        if callable(method):
+            monthly_coll = method()
+            return _monthly_by_month(monthly_coll)
+
+    datetimes = list(getattr(collection, "datetimes", []) or [])
+    if len(datetimes) == len(raw_values):
+        totals = {}
+        missing = 0
+        for dt, value in zip(datetimes, raw_values):
+            month = _month_int(dt)
+            if month is None:
+                continue
+            if _is_finite_number(value):
+                totals[month] = totals.get(month, 0.0) + float(value)
+            else:
+                missing += 1
+        return totals, missing
+
+    return {}, raw_missing
+
+
+def _collection_unit(collection: Any, fallback: str | None = None) -> str:
+    header = getattr(collection, "header", None)
+    unit = getattr(header, "unit", None) if header is not None else None
+    if unit is not None and str(unit).strip():
+        return str(unit).strip()
+    if fallback is not None and str(fallback).strip():
+        return str(fallback).strip()
+    return "unknown"
 
 
 def _collection_scope(collection: Any) -> str | None:
@@ -276,13 +326,251 @@ def _in_scope(collection: Any, query: str | None) -> bool:
     return query.lower() in " ".join(map(str, metadata.values())).lower()
 
 
-def _time_range(period: str, names: list[str] | None = None) -> dict[str, Any]:
-    result: dict[str, Any] = {"period": period}
-    if period == "monthly":
-        result["months"] = list(range(1, 13))
+def _analysis_period_info(ap: Any) -> dict[str, Any] | None:
+    st_month = getattr(ap, "st_month", None)
+    st_day = getattr(ap, "st_day", None)
+    end_month = getattr(ap, "end_month", None)
+    end_day = getattr(ap, "end_day", None)
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (st_month, st_day, end_month, end_day)):
+        return None
+    months = [
+        int(m)
+        for m in (getattr(ap, "months_int", None) or ())
+        if isinstance(m, int) and not isinstance(m, bool) and 1 <= m <= 12
+    ]
+    if not months and st_month <= end_month:
+        months = list(range(st_month, end_month + 1))
+    return {
+        "label": str(ap),
+        "start_month": st_month,
+        "start_day": st_day,
+        "end_month": end_month,
+        "end_day": end_day,
+        "start_date": f"{st_month:02d}-{st_day:02d}",
+        "end_date": f"{end_month:02d}-{end_day:02d}",
+        "is_annual": bool(getattr(ap, "is_annual", False)),
+        "timestep": getattr(ap, "timestep", None),
+        "months": months,
+    }
+
+
+def _is_design_day_period(ap_info: dict[str, Any], name: str | None) -> bool:
+    single_day = (
+        ap_info["start_month"] == ap_info["end_month"]
+        and ap_info["start_day"] == ap_info["end_day"]
+    )
+    if not single_day:
+        return False
+    upper = str(name or "").upper()
+    return any(token in upper for token in ("ANN CLG", "ANN HTG", "CONDNS", "DESIGN"))
+
+
+def _build_time_range(
+    period: str,
+    *,
+    sql: Any | None = None,
+    collections: list[Any] | None = None,
+    observed_months: list[int] | None = None,
+    run_period_names: list[str] | None = None,
+    prefer_non_design_periods: bool = False,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "period": period,
+        "requested_period": period,
+    }
+    names = list(run_period_names or ())
+    if not names and sql is not None:
+        names = [str(name) for name in (getattr(sql, "run_period_names", ()) or ()) if name]
+    reporting_frequency = getattr(sql, "reporting_frequency", None) if sql is not None else None
+
+    ap_infos: list[dict[str, Any]] = []
+    seen_aps: set[tuple[Any, ...]] = set()
+    for coll in collections or ():
+        header = getattr(coll, "header", None)
+        ap = getattr(header, "analysis_period", None) if header is not None else None
+        if ap is None:
+            continue
+        info = _analysis_period_info(ap)
+        if info is None:
+            continue
+        key = (
+            info["start_month"],
+            info["start_day"],
+            info["end_month"],
+            info["end_day"],
+            info["is_annual"],
+            info["timestep"],
+        )
+        if key not in seen_aps:
+            seen_aps.add(key)
+            ap_infos.append(info)
+
+    if not ap_infos and sql is not None:
+        raw_periods = list(getattr(sql, "run_periods", ()) or ())
+        paired: list[tuple[dict[str, Any], str | None]] = []
+        for idx, ap in enumerate(raw_periods):
+            info = _analysis_period_info(ap)
+            if info is None:
+                continue
+            rp_name = names[idx] if idx < len(names) else None
+            paired.append((info, rp_name))
+        if prefer_non_design_periods and paired:
+            non_design = [
+                info for info, rp_name in paired if not _is_design_day_period(info, rp_name)
+            ]
+            selected = non_design or [info for info, _ in paired]
+        else:
+            selected = [info for info, _ in paired]
+        for info in selected:
+            key = (
+                info["start_month"],
+                info["start_day"],
+                info["end_month"],
+                info["end_day"],
+                info["is_annual"],
+                info["timestep"],
+            )
+            if key not in seen_aps:
+                seen_aps.add(key)
+                ap_infos.append(info)
+
+    cleaned_months = sorted(
+        {
+            int(m)
+            for m in (observed_months or ())
+            if isinstance(m, int) and not isinstance(m, bool) and 1 <= m <= 12
+        }
+    )
+
+    if ap_infos:
+        is_annual = any(info["is_annual"] for info in ap_infos)
+        start_info = min(ap_infos, key=lambda info: (info["start_month"], info["start_day"]))
+        end_info = max(ap_infos, key=lambda info: (info["end_month"], info["end_day"]))
+        ap_months = sorted({month for info in ap_infos for month in info["months"]})
+        actual_months = cleaned_months or ap_months
+        result.update(
+            {
+                "actual_period": "annual" if is_annual else "partial",
+                "coverage": "annual" if is_annual else "partial",
+                "is_annual": is_annual,
+                "is_partial": not is_annual,
+                "start_date": start_info["start_date"],
+                "end_date": end_info["end_date"],
+                "start_month": start_info["start_month"],
+                "start_day": start_info["start_day"],
+                "end_month": end_info["end_month"],
+                "end_day": end_info["end_day"],
+                "months": actual_months,
+                "analysis_periods": [info["label"] for info in ap_infos],
+            }
+        )
+    elif cleaned_months:
+        is_annual = cleaned_months == list(range(1, 13))
+        result.update(
+            {
+                "actual_period": "annual" if is_annual else "partial",
+                "coverage": "annual" if is_annual else "partial",
+                "is_annual": is_annual,
+                "is_partial": not is_annual,
+                "months": cleaned_months,
+            }
+        )
+    else:
+        result.update(
+            {
+                "actual_period": "unknown",
+                "coverage": "unavailable",
+                "is_annual": None,
+                "is_partial": None,
+            }
+        )
+        if period == "monthly":
+            result["months"] = []
+
     if names:
         result["run_period_names"] = names
+    if reporting_frequency is not None:
+        result["reporting_frequency"] = str(reporting_frequency)
     return result
+
+
+def _time_range(period: str, names: list[str] | None = None) -> dict[str, Any]:
+    return _build_time_range(period, run_period_names=names)
+
+
+def _add_partial_period_warning(
+    warnings: list[str],
+    *,
+    period: str,
+    time_range: dict[str, Any],
+    kind_label: str,
+) -> None:
+    if time_range.get("is_annual") is not False:
+        return
+    start_date = time_range.get("start_date")
+    end_date = time_range.get("end_date")
+    span = f"{start_date} to {end_date}" if start_date and end_date else "a partial period"
+    if period == "annual":
+        _append_warning(
+            warnings,
+            f"Requested annual {kind_label} summary, but recorded SQL data covers only {span} "
+            "(non-annual run period); values reflect the observed period only.",
+        )
+    elif period == "monthly":
+        months = time_range.get("months") or []
+        _append_warning(
+            warnings,
+            f"Requested monthly {kind_label} summary, but recorded SQL data covers only {span} "
+            f"(months {months}); only observed months are reported.",
+        )
+
+
+def _build_metric(
+    *,
+    name: str,
+    raw_value: float | list[float],
+    source_unit: str | None,
+    unit_preference: str | None,
+    period: str,
+    aggregation: str,
+    warnings: list[str],
+    source_file: str | None = None,
+    time_range: dict[str, Any] | None = None,
+    missing_count: int = 0,
+    ignore_mismatched_domain: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    plan = plan_conversion(
+        source_unit,
+        unit_preference,
+        ignore_mismatched_domain=ignore_mismatched_domain,
+    )
+    _append_warning(warnings, plan.warning)
+    if isinstance(raw_value, list):
+        raw_clean: Any = [float(val) for val in raw_value]
+        converted: Any = plan.convert_sequence(raw_clean)
+    else:
+        raw_clean = float(raw_value)
+        converted = plan.convert_scalar(raw_clean)
+    metric: dict[str, Any] = {
+        "name": name,
+        "value": converted,
+        "unit": plan.target_unit,
+        "raw_value": raw_clean,
+        "source_unit": plan.source_unit,
+        "period": period,
+        "aggregation": aggregation,
+        "conversion": plan.metadata(),
+        "has_missing_values": missing_count > 0,
+        "missing_count": missing_count,
+    }
+    if source_file is not None:
+        metric["source_file"] = source_file
+    if time_range is not None:
+        metric["time_range"] = dict(time_range)
+    if extra:
+        metric.update(extra)
+    return metric
 
 
 def _context(root: Path, record: dict[str, Any]) -> dict[str, Any]:
@@ -290,10 +578,25 @@ def _context(root: Path, record: dict[str, Any]) -> dict[str, Any]:
         payload = json.loads(_absolute_output_path(root, record, "eui").read_text(encoding="utf-8"))
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         payload = {}
+    unit_system, unit_system_source, _ = resolve_eui_unit_system(record, payload if isinstance(payload, dict) else None)
+    area_unit = eui_source_units(unit_system)["floor_area"]
+    raw_area = payload.get("total_floor_area") if isinstance(payload, dict) else None
+    floor_area_value = float(raw_area) if _is_finite_number(raw_area) else None
+    floor_area_m2: float | None = None
+    if floor_area_value is not None:
+        if unit_system == "si":
+            floor_area_m2 = floor_area_value
+        elif unit_system == "ip":
+            area_plan = plan_conversion("ft²", "m²")
+            floor_area_m2 = area_plan.convert_scalar(floor_area_value)
     return {
         "cop": {"value": None, "applied": False, "reason": "COP was not inferred from result files."},
-        "floor_area_m2": payload.get("total_floor_area"),
-        "floor_area_source": "eui.json" if payload.get("total_floor_area") is not None else None,
+        "floor_area": floor_area_value,
+        "floor_area_unit": area_unit if floor_area_value is not None else None,
+        "floor_area_m2": floor_area_m2,
+        "floor_area_source": "eui.json" if floor_area_value is not None else None,
+        "unit_system": unit_system,
+        "unit_system_source": unit_system_source,
         "multiplier": {"value": None, "applied": False, "reason": "No additional multiplier was applied to EnergyPlus results."},
     }
 
@@ -492,7 +795,7 @@ def _energy_use(
             reason=f"Annual EUI output is unavailable: {exc}",
             required=["eui.json"],
         )
-    if not isinstance(payload, dict) or not isinstance(payload.get("eui"), (int, float)):
+    if not isinstance(payload, dict) or not _is_finite_number(payload.get("eui")):
         return _blocked(
             root=root,
             manifest_target=manifest_target,
@@ -505,46 +808,102 @@ def _energy_use(
             reason="The annual EUI output has no numeric eui value.",
             required=["eui.json"],
         )
-    warnings = ["The annual EUI output is whole-building; scope was recorded but not applied."] if scope is not None else []
+
+    warnings: list[str] = []
+    if scope is not None:
+        _append_warning(warnings, "The annual EUI output is whole-building; scope was recorded but not applied.")
+
+    eui_source = _source(root, record, "eui")
+    sql_source = _source(root, record, "sql")
+    eui_file_rel = str(eui_source.get("path") or "eui.json")
+
+    sql_obj: Any = None
+    if sql_source["exists"] and sql_source.get("path"):
+        try:
+            sql_obj = SQLiteResult(str((root / str(sql_source["path"])).resolve()))
+        except Exception as exc:
+            _append_warning(warnings, f"Backing eplusout.sql could not be parsed for run-period verification: {exc}")
+
+    time_range = _build_time_range(period, sql=sql_obj, prefer_non_design_periods=True)
+    _add_partial_period_warning(warnings, period=period, time_range=time_range, kind_label="energy_use")
+
+    unit_system, unit_system_source, unit_system_warning = resolve_eui_unit_system(record, payload)
+    _append_warning(warnings, unit_system_warning)
+    is_annual_eui = time_range.get("is_annual") is not False
+    source_units = eui_source_units(unit_system, is_annual=is_annual_eui)
+
     metrics: list[dict[str, Any]] = []
-    eui_unit = "kWh/m²·yr"
 
-    def add(name: str, value: Any, source_unit: str, metric_type: str, **fields: Any) -> None:
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
+    def add(
+        name: str,
+        value: Any,
+        source_unit: str,
+        metric_type: str,
+        *,
+        ignore_mismatched_domain: bool = False,
+        **fields: Any,
+    ) -> None:
+        if not _is_finite_number(value):
             return
-        converted, unit, conversion, warning = _convert(float(value), source_unit, unit_preference)
-        if warning:
-            warnings.append(warning)
-        metrics.append({
-            "name": name,
-            "value": converted,
-            "unit": unit,
-            "period": "annual",
-            "source_output": "eui",
-            "metric_type": metric_type,
-            "aggregation": "read from eui.json",
-            "conversion": conversion,
-            **fields,
-        })
+        metrics.append(
+            _build_metric(
+                name=name,
+                raw_value=float(value),
+                source_unit=source_unit,
+                unit_preference=unit_preference,
+                period=period,
+                aggregation="read from eui.json",
+                warnings=warnings,
+                source_file=eui_file_rel,
+                time_range=time_range,
+                ignore_mismatched_domain=ignore_mismatched_domain,
+                extra={
+                    "source_output": "eui",
+                    "metric_type": metric_type,
+                    **fields,
+                },
+            )
+        )
 
-    add("eui", payload["eui"], eui_unit, "energy_use_intensity")
-    add("total_energy", payload.get("total_energy"), "kWh", "total_energy")
-    if isinstance(payload.get("total_floor_area"), (int, float)):
-        metrics.append({
-            "name": "total_floor_area",
-            "value": payload["total_floor_area"],
-            "unit": "m²",
-            "period": "annual",
-            "source_output": "eui",
-            "metric_type": "floor_area",
-            "aggregation": "read from eui.json",
-            "conversion": {"source_unit": "m²", "target_unit": "m²", "factor": 1.0},
-        })
+    add("eui", payload["eui"], source_units["eui"], "energy_use_intensity")
+    add("total_energy", payload.get("total_energy"), source_units["total_energy"], "total_energy")
+    add(
+        "total_floor_area",
+        payload.get("total_floor_area"),
+        source_units["floor_area"],
+        "floor_area",
+        ignore_mismatched_domain=True,
+    )
     end_uses = payload.get("end_uses") if isinstance(payload.get("end_uses"), dict) else {}
     for name, value in end_uses.items():
-        add(str(name).lower().replace(" ", "_"), value, eui_unit, "end_use_energy_intensity", end_use=str(name))
+        add(
+            str(name).lower().replace(" ", "_"),
+            value,
+            source_units["eui"],
+            "end_use_energy_intensity",
+            end_use=str(name),
+        )
+
     summary_end_uses = {item["end_use"]: item["value"] for item in metrics if item.get("end_use")}
-    evidence = _energy_run_result_evidence(garden_root=root, run_id=run_id, record=record)
+    total_energy_metric = next((item for item in metrics if item["name"] == "total_energy"), None)
+    floor_area_metric = next((item for item in metrics if item["name"] == "total_floor_area"), None)
+
+    evidence = dict(_energy_run_result_evidence(garden_root=root, run_id=run_id, record=record))
+    sql_traceable = bool(sql_source["exists"])
+    evidence["eui_readable"] = True
+    evidence["sql_traceable"] = sql_traceable
+    evidence["eui_exists"] = bool(eui_source["exists"])
+    evidence["sql_exists"] = sql_traceable
+    if not sql_traceable:
+        evidence["final_answer_ready"] = False
+        _append_warning(
+            warnings,
+            "eui.json is readable, but the backing eplusout.sql file is missing on disk; "
+            "SQL traceability and simulated time range could not be verified.",
+        )
+
+    effective_unit_system = infer_unit_system_from_units([str(item["unit"]) for item in metrics])
+    sources = _dedupe_sources([eui_source, sql_source])
     return _result(
         manifest_target=manifest_target,
         run_target=record.get("target") or run_target,
@@ -553,17 +912,34 @@ def _energy_use(
         period=period,
         scope=scope,
         metrics=metrics,
-        sources=[_source(root, record, "eui")],
-        aggregation={"method": "read", "conversion": "EUI and end-use values are reported as stored.", "time_range": _time_range(period)},
+        sources=sources,
+        aggregation={
+            "method": "read",
+            "conversion": (
+                f"Resolved eui.json source unit system as {unit_system!r} ({unit_system_source}); "
+                "applied unit_preference via upstream Ladybug unit definitions when compatible."
+            ),
+            "time_range": time_range,
+        },
         warnings=warnings,
         extra={
             "eui": metrics[0]["value"],
+            "eui_unit": metrics[0]["unit"],
             "end_uses": summary_end_uses,
-            "total_energy": next((item["value"] for item in metrics if item["name"] == "total_energy"), None),
-            "total_floor_area": payload.get("total_floor_area"),
+            "total_energy": total_energy_metric["value"] if total_energy_metric is not None else None,
+            "total_floor_area": floor_area_metric["value"] if floor_area_metric is not None else None,
+            "total_floor_area_unit": floor_area_metric["unit"] if floor_area_metric is not None else None,
+            "unit_system": effective_unit_system,
+            "source_unit_system": unit_system,
+            "unit_system_source": unit_system_source,
+            "eui_readable": True,
+            "sql_traceable": sql_traceable,
             "result_evidence": evidence,
             "final_answer_ready": evidence["final_answer_ready"],
-            "interpretation": {**_context(root, record), "aggregation": "EUI and end-use values are read without recomputation."},
+            "interpretation": {
+                **_context(root, record),
+                "aggregation": "EUI and end-use values are read from eui.json with run-record unit resolution.",
+            },
         },
     )
 
@@ -599,78 +975,150 @@ def _loads(
         available_outputs_info=list(getattr(sql, "available_outputs_info", []) or []),
     )
     available_set = {str(name) for name in (getattr(sql, "available_outputs", ()) or ())}
-    units = {str(item["output_name"]): str(item.get("unit") or "kWh") for item in infos if item.get("output_name")}
+    info_units = {
+        str(item["output_name"]): str(item.get("unit"))
+        for item in infos
+        if item.get("output_name") and item.get("unit")
+    }
     matched: dict[str, list[str]] = {category: [] for category in _LOAD_CATEGORIES}
     for category in _LOAD_CATEGORIES:
         for candidate_group in _LOAD_ALLOWLISTS[category]:
             selected_output = next((name for name in candidate_group if name in available_set), None)
             if selected_output is not None:
                 matched[category].append(selected_output)
+
     query = _scope_query(scope)
+    sql_file_rel = to_posix_relative(sql_path, root)
     metrics: list[dict[str, Any]] = []
     warnings: list[str] = []
     missing: list[str] = []
-    sources = [_source(root, record, "sql")]
+    sources = [_source(root, record, "sql") | {"path": sql_file_rel, "exists": True}]
+    all_collections: list[Any] = []
+    all_observed_months: set[int] = set()
+
     for category in _LOAD_CATEGORIES:
-        series: list[tuple[str, Any, str | None]] = []
+        series: list[tuple[str, Any, str | None, str]] = []
         for output_name in matched[category]:
-            series.extend(
-                (output_name, collection, _collection_scope(collection))
-                for collection in _data_collections(sql, output_name, None)
-                if _in_scope(collection, query)
-            )
+            fallback_unit = info_units.get(output_name)
+            for collection in _data_collections(sql, output_name, None):
+                if _in_scope(collection, query):
+                    series.append(
+                        (
+                            output_name,
+                            collection,
+                            _collection_scope(collection),
+                            _collection_unit(collection, fallback_unit),
+                        )
+                    )
         if not series:
             missing.append(category)
-            warnings.append(f"No existing SQL output supports the {category} load summary.")
+            _append_warning(warnings, f"No existing SQL output supports the {category} load summary.")
             continue
-        output_names = sorted({item[0] for item in series})
+
+        source_unit = next((unit for _, _, _, unit in series if unit and unit != "unknown"), "unknown")
+        used_series: list[tuple[str, Any, str | None, str]] = []
+        category_missing_count = 0
+
+        if period == "annual":
+            raw_total = 0.0
+            valid_points = 0
+            for output_name, collection, scope_label, coll_unit in series:
+                nums, miss = _finite_numeric(collection)
+                category_missing_count += miss
+                if not nums:
+                    continue
+                if coll_unit != source_unit and source_unit != "unknown":
+                    align_plan = plan_conversion(coll_unit, source_unit)
+                    if align_plan.warning:
+                        _append_warning(
+                            warnings,
+                            f"Skipped {output_name!r} for {category} load sum because unit {coll_unit!r} "
+                            f"cannot align with {source_unit!r}.",
+                        )
+                        continue
+                    nums = align_plan.convert_sequence(nums)
+                raw_total += sum(nums)
+                valid_points += len(nums)
+                used_series.append((output_name, collection, scope_label, coll_unit))
+            if valid_points == 0:
+                missing.append(category)
+                _append_warning(warnings, f"SQL outputs for {category} contain no finite numeric values.")
+                continue
+            raw_value: float | list[float] = raw_total
+            ordered_months: list[int] = []
+        else:
+            totals_by_month: dict[int, float] = {}
+            for output_name, collection, scope_label, coll_unit in series:
+                month_map, miss = _monthly_by_month(collection)
+                category_missing_count += miss
+                if not month_map:
+                    continue
+                align_plan = (
+                    plan_conversion(coll_unit, source_unit)
+                    if coll_unit != source_unit and source_unit != "unknown"
+                    else None
+                )
+                if align_plan is not None and align_plan.warning:
+                    _append_warning(
+                        warnings,
+                        f"Skipped {output_name!r} for {category} monthly load sum because unit {coll_unit!r} "
+                        f"cannot align with {source_unit!r}.",
+                    )
+                    continue
+                for month_num, month_val in month_map.items():
+                    aligned_val = align_plan.convert_scalar(month_val) if align_plan is not None else month_val
+                    totals_by_month[month_num] = totals_by_month.get(month_num, 0.0) + aligned_val
+                used_series.append((output_name, collection, scope_label, coll_unit))
+            if not totals_by_month:
+                missing.append(category)
+                _append_warning(warnings, f"SQL outputs for {category} have no monthly values.")
+                continue
+            ordered_months = sorted(totals_by_month)
+            raw_value = [totals_by_month[month] for month in ordered_months]
+            all_observed_months.update(ordered_months)
+
+        output_names = sorted({item[0] for item in used_series})
+        cat_collections = [item[1] for item in used_series]
+        all_collections.extend(cat_collections)
         sources.extend(
             _source(root, record, "sql", output_name=output_name)
-            | {"path": to_posix_relative(sql_path, root), "exists": True}
+            | {"path": sql_file_rel, "exists": True}
             for output_name in output_names
         )
-        source_unit = next((units.get(name) for name in output_names if units.get(name)), "kWh")
-        if period == "annual":
-            value = sum(sum(_numeric(collection)) for _, collection, _ in series)
-            converted, unit, conversion, warning = _convert(value, source_unit, unit_preference)
-        else:
-            monthly_values: list[float] = []
-            for _, collection, _ in series:
-                values = _monthly(collection)
-                if len(monthly_values) < len(values):
-                    monthly_values.extend([0.0] * (len(values) - len(monthly_values)))
-                for index, current in enumerate(values):
-                    monthly_values[index] += current
-            if not monthly_values:
-                missing.append(category)
-                warnings.append(f"SQL outputs for {category} have no monthly values.")
-                continue
-            converted_values = []
-            converted = None
-            unit = source_unit
-            conversion = None
-            warning = None
-            for value in monthly_values:
-                converted, unit, conversion, warning = _convert(value, source_unit, unit_preference)
-                converted_values.append(converted)
-            value = converted_values
-        if warning:
-            warnings.append(warning)
-        metric = {
-            "name": category,
-            "value": value,
-            "unit": unit,
-            "period": period,
+        metric_time_range = _build_time_range(
+            period,
+            sql=sql,
+            collections=cat_collections,
+            observed_months=ordered_months or None,
+        )
+        metric_extra: dict[str, Any] = {
             "source_outputs": output_names,
             "scope": scope,
-            "series_count": len(series),
-            "series_scopes": sorted({label for _, _, label in series if label}),
-            "aggregation": "sum across matching SQL DataCollection series" if period == "annual" else "sum by calendar month",
-            "conversion": conversion,
+            "series_count": len(used_series),
+            "series_scopes": sorted({label for _, _, label, _ in used_series if label}),
         }
         if period == "monthly":
-            metric["months"] = list(range(1, len(value) + 1))
-        metrics.append(metric)
+            metric_extra["months"] = ordered_months
+        metrics.append(
+            _build_metric(
+                name=category,
+                raw_value=raw_value,
+                source_unit=source_unit,
+                unit_preference=unit_preference,
+                period=period,
+                aggregation=(
+                    "sum across matching SQL DataCollection series"
+                    if period == "annual"
+                    else "sum by calendar month"
+                ),
+                warnings=warnings,
+                source_file=sql_file_rel,
+                time_range=metric_time_range,
+                missing_count=category_missing_count,
+                extra=metric_extra,
+            )
+        )
+
     if not metrics:
         return _blocked(
             root=root,
@@ -685,6 +1133,14 @@ def _loads(
             required=list(_LOAD_OUTPUTS),
             warnings=warnings,
         )
+
+    overall_time_range = _build_time_range(
+        period,
+        sql=sql,
+        collections=all_collections,
+        observed_months=sorted(all_observed_months) if all_observed_months else None,
+    )
+    _add_partial_period_warning(warnings, period=period, time_range=overall_time_range, kind_label="loads")
     load_values = {metric["name"]: metric for metric in metrics}
     return _result(
         manifest_target=manifest_target,
@@ -698,7 +1154,7 @@ def _loads(
         aggregation={
             "method": "sum",
             "conversion": "SQL source units are retained unless unit_preference is convertible.",
-            "time_range": _time_range(period, list(getattr(sql, "run_period_names", ()) or ())),
+            "time_range": overall_time_range,
         },
         warnings=warnings,
         extra={
@@ -764,7 +1220,13 @@ def _compute_coincident_peak(
     for rate_name in _PEAK_RATE_CANDIDATES[category]:
         if rate_name in available:
             colls = _data_collections(sql, rate_name, None)
-            peak_w, step_idx, count = _coincident_from_collections(colls, query=query, scale=1.0)
+            if not colls or isinstance(colls[0], (int, float)):
+                continue
+            rate_unit = _collection_unit(colls[0], "W")
+            rate_plan = plan_conversion(rate_unit, "W")
+            if rate_plan.warning:
+                continue
+            peak_w, step_idx, count = _coincident_from_collections(colls, query=query, scale=rate_plan.factor)
             if peak_w is not None:
                 return peak_w, step_idx, "sql_hourly_rate", rate_name, count
 
@@ -777,8 +1239,11 @@ def _compute_coincident_peak(
             ap = getattr(header, "analysis_period", None) if header else None
             timestep = getattr(ap, "timestep", 1) or 1
             if "hourly" in type(colls[0]).__name__.lower():
-                unit_str = str(getattr(header, "unit", "") or "").lower()
-                scale = 1000.0 * float(timestep) if unit_str == "kwh" else 1.0
+                energy_unit = _collection_unit(colls[0], "kWh")
+                energy_plan = plan_conversion(energy_unit, "Wh")
+                if energy_plan.warning:
+                    continue
+                scale = energy_plan.factor * float(timestep)
                 peak_w, step_idx, count = _coincident_from_collections(colls, query=query, scale=scale)
                 if peak_w is not None:
                     return peak_w, step_idx, "sql_hourly_energy", energy_name, count
@@ -811,9 +1276,10 @@ def _peaks(
             required=["epluszsz.csv", "eplusout.sql"],
         )
     sql = None
+    sql_path: Path | None = None
     sql_error: str | None = None
     try:
-        _, _sql_path, sql, _ = _sql_result(garden_root=root, run_target=run_target, run_id=run_id)
+        _, sql_path, sql, _ = _sql_result(garden_root=root, run_target=run_target, run_id=run_id)
     except (OSError, ValueError) as exc:
         sql_error = str(exc)
 
@@ -823,7 +1289,13 @@ def _peaks(
     missing: list[str] = []
     warnings: list[str] = []
     if sql_error is not None:
-        warnings.append(f"Energy sizing SQL is unavailable ({sql_error}); attempting ZSZ fallback.")
+        _append_warning(warnings, f"Energy sizing SQL is unavailable ({sql_error}); attempting ZSZ fallback.")
+
+    peaks_time_range = _build_time_range(period, sql=sql)
+    power_plan = plan_conversion("W", unit_preference)
+    sql_file_rel = to_posix_relative(sql_path, root) if sql_path is not None else None
+    zsz_source = _source(root, record, "zsz")
+    zsz_file_rel = str(zsz_source.get("path")) if zsz_source.get("path") else None
 
     size_groups = {
         "heating": getattr(sql, "zone_heating_sizes", ()) if sql is not None else (),
@@ -838,7 +1310,7 @@ def _peaks(
         values = [
             float(item.get("final_design_load", item.get("calculated_design_load")))
             for item in selected
-            if isinstance(item.get("final_design_load", item.get("calculated_design_load")), (int, float))
+            if _is_finite_number(item.get("final_design_load", item.get("calculated_design_load")))
         ]
         coincident_w, peak_step_idx, coincident_src, coincident_output, coincident_zones = (
             _compute_coincident_peak(
@@ -851,79 +1323,87 @@ def _peaks(
         )
         if not values and coincident_w is None:
             missing.append(category)
-            warnings.append(f"No sizing or hourly peak result supports the {category} peak summary for the requested scope.")
+            _append_warning(
+                warnings,
+                f"No sizing or hourly peak result supports the {category} peak summary for the requested scope.",
+            )
             continue
 
-        unit = "W"
-        conversion = {"source_unit": "W", "target_unit": "W", "factor": 1.0}
-        converted_values: list[float] = []
-        for value in values:
-            converted, unit, conversion, warning = _convert(value, "W", unit_preference)
-            converted_values.append(converted)
-            if warning and warning not in warnings:
-                warnings.append(warning)
-
-        coincident_converted = None
-        if coincident_w is not None:
-            coincident_converted, unit, conversion, warning = _convert(coincident_w, "W", unit_preference)
-            if warning and warning not in warnings:
-                warnings.append(warning)
+        _append_warning(warnings, power_plan.warning)
+        converted_values = power_plan.convert_sequence(values)
+        unit = power_plan.target_unit
+        coincident_converted = power_plan.convert_scalar(coincident_w) if coincident_w is not None else None
 
         max_zone_peak = max(converted_values) if converted_values else None
         non_coincident_sum = sum(converted_values) if converted_values else None
-        primary_value = max_zone_peak if max_zone_peak is not None else coincident_converted
-        metric = {
-            "name": f"{category}_peak",
-            "value": primary_value,
-            "max_zone_peak": max_zone_peak,
-            "coincident_peak": coincident_converted,
-            "non_coincident_sum": non_coincident_sum,
-            "coincident_source": coincident_src,
-            "coincident_output": coincident_output,
-            "coincident_zone_count": coincident_zones,
-            "peak_step_index": peak_step_idx,
-            "unit": unit,
-            "period": "annual",
-            "source_outputs": ["epluszsz.csv", "eplusout.sql"],
-            "scope": scope,
-            "aggregation": (
+        raw_primary = max(values) if values else float(coincident_w)
+        primary_source_file = sql_file_rel or zsz_file_rel
+        metric = _build_metric(
+            name=f"{category}_peak",
+            raw_value=raw_primary,
+            source_unit="W",
+            unit_preference=unit_preference,
+            period="annual",
+            aggregation=(
                 "maximum final_design_load across matching sizing zones "
                 "with coincident building peak"
             ),
-            "conversion": conversion,
-            "range": (
-                {"minimum": min(converted_values), "maximum": max(converted_values), "unit": unit}
-                if converted_values
-                else {"minimum": coincident_converted, "maximum": coincident_converted, "unit": unit}
-            ),
-            "count": len(selected) if selected else coincident_zones,
-        }
+            warnings=warnings,
+            source_file=primary_source_file,
+            time_range=peaks_time_range,
+            extra={
+                "max_zone_peak": max_zone_peak,
+                "coincident_peak": coincident_converted,
+                "non_coincident_sum": non_coincident_sum,
+                "coincident_source": coincident_src,
+                "coincident_output": coincident_output,
+                "coincident_zone_count": coincident_zones,
+                "peak_step_index": peak_step_idx,
+                "source_outputs": ["epluszsz.csv", "eplusout.sql"],
+                "scope": scope,
+                "range": (
+                    {"minimum": min(converted_values), "maximum": max(converted_values), "unit": unit}
+                    if converted_values
+                    else {"minimum": coincident_converted, "maximum": coincident_converted, "unit": unit}
+                ),
+                "count": len(selected) if selected else coincident_zones,
+            },
+        )
         metrics.append(metric)
-        if coincident_converted is not None:
+        if coincident_w is not None:
+            coincident_source_file = zsz_file_rel if coincident_src == "zsz" else sql_file_rel
             metrics.append(
-                {
-                    "name": f"{category}_coincident_peak",
-                    "value": coincident_converted,
-                    "unit": unit,
-                    "period": "annual",
-                    "source_outputs": [coincident_output or "epluszsz.csv"],
-                    "scope": scope,
-                    "peak_step_index": peak_step_idx,
-                    "zone_count": coincident_zones,
-                    "aggregation": f"coincident sum across matching zones from {coincident_src}",
-                    "conversion": conversion,
-                }
+                _build_metric(
+                    name=f"{category}_coincident_peak",
+                    raw_value=coincident_w,
+                    source_unit="W",
+                    unit_preference=unit_preference,
+                    period="annual",
+                    aggregation=f"coincident sum across matching zones from {coincident_src}",
+                    warnings=warnings,
+                    source_file=coincident_source_file,
+                    time_range=peaks_time_range,
+                    extra={
+                        "source_outputs": [coincident_output or "epluszsz.csv"],
+                        "scope": scope,
+                        "peak_step_index": peak_step_idx,
+                        "zone_count": coincident_zones,
+                    },
+                )
             )
         details[category] = [
             {
                 "zone_name": item.get("zone_name"),
                 "load_type": item.get("load_type"),
                 "value": converted_values[index],
+                "raw_value": values[index],
                 "unit": unit,
+                "source_unit": "W",
                 "design_day_name": item.get("design_day_name"),
                 "peak_date_time": item.get("peak_date_time"),
             }
             for index, item in enumerate(selected)
+            if index < len(converted_values)
         ]
     if not metrics:
         return _blocked(
@@ -952,11 +1432,11 @@ def _peaks(
         period=period,
         scope=scope,
         metrics=metrics,
-        sources=[_source(root, record, "zsz"), _source(root, record, "sql")],
+        sources=[zsz_source, _source(root, record, "sql")],
         aggregation={
             "method": "maximum_and_coincident_sum",
             "conversion": "Max zone peak uses final_design_load; coincident peak sums zone profiles per timestep from ZSZ or hourly SQL.",
-            "time_range": _time_range(period),
+            "time_range": peaks_time_range,
         },
         warnings=warnings,
         extra={
@@ -1076,44 +1556,72 @@ def _load_balance(
         ("floor_conduction", lb.floor_conduction),
         ("storage", lb.storage),
     )
+    sql_file_rel = to_posix_relative(sql_path, root)
     metrics: list[dict[str, Any]] = []
     terms_map: dict[str, Any] = {}
     warnings: list[str] = []
+    used_collections: list[Any] = []
+    observed_months: set[int] = set()
     floor_area = lb.floor_area or None
+    area_unit = load_balance_area_unit(getattr(lb, "units", None))
+    pref_system = normalize_unit_system_preference(unit_preference)
+    if floor_area and area_unit != "unknown" and pref_system is not None:
+        area_plan = plan_conversion(area_unit, pref_system)
+        norm_floor_area: float | None = area_plan.convert_scalar(float(floor_area))
+        norm_area_unit = area_plan.target_unit
+    else:
+        norm_floor_area = float(floor_area) if floor_area else None
+        norm_area_unit = area_unit
+
     for term_name, coll in term_defs:
         if coll is None:
             continue
-        source_unit = str(getattr(getattr(coll, "header", None), "unit", None) or "kWh")
+        source_unit = _collection_unit(coll, "kWh")
         if period == "annual":
-            raw_val = sum(_numeric(coll))
-            converted, unit, conversion, warning = _convert(raw_val, source_unit, unit_preference)
-            value: Any = converted
-        else:
-            monthly_vals = _monthly(coll)
-            if not monthly_vals:
+            nums, missing_count = _finite_numeric(coll)
+            if not nums:
                 continue
-            converted_list: list[float] = []
-            unit = source_unit
-            conversion = {"source_unit": source_unit, "target_unit": source_unit, "factor": 1.0}
-            warning = None
-            for mv in monthly_vals:
-                c_val, unit, conversion, warning = _convert(mv, source_unit, unit_preference)
-                converted_list.append(c_val)
-            value = converted_list
-        if warning and warning not in warnings:
-            warnings.append(warning)
-        metric: dict[str, Any] = {
-            "name": term_name,
-            "value": value,
-            "unit": unit,
-            "period": period,
-            "source_output": "eplusout.sql",
-            "aggregation": "LoadBalance thermal balance term",
-            "conversion": conversion,
-        }
-        if floor_area and period == "annual" and isinstance(value, (int, float)):
-            metric["normalized_value"] = value / floor_area
-            metric["normalized_unit"] = f"{unit}/m²"
+            raw_val: float | list[float] = sum(nums)
+            ordered_months: list[int] = []
+        else:
+            month_map, missing_count = _monthly_by_month(coll)
+            if not month_map:
+                continue
+            ordered_months = sorted(month_map)
+            raw_val = [month_map[month] for month in ordered_months]
+            observed_months.update(ordered_months)
+
+        used_collections.append(coll)
+        term_time_range = _build_time_range(
+            period,
+            sql=sql,
+            collections=[coll],
+            observed_months=ordered_months or None,
+        )
+        term_extra: dict[str, Any] = {"source_output": "eplusout.sql"}
+        if period == "monthly":
+            term_extra["months"] = ordered_months
+        metric = _build_metric(
+            name=term_name,
+            raw_value=raw_val,
+            source_unit=source_unit,
+            unit_preference=unit_preference,
+            period=period,
+            aggregation="LoadBalance thermal balance term",
+            warnings=warnings,
+            source_file=sql_file_rel,
+            time_range=term_time_range,
+            missing_count=missing_count,
+            extra=term_extra,
+        )
+        if (
+            norm_floor_area
+            and norm_area_unit != "unknown"
+            and period == "annual"
+            and isinstance(metric["value"], (int, float))
+        ):
+            metric["normalized_value"] = metric["value"] / norm_floor_area
+            metric["normalized_unit"] = f"{metric['unit']}/{norm_area_unit}"
         metrics.append(metric)
         terms_map[term_name] = metric
 
@@ -1131,6 +1639,13 @@ def _load_balance(
             required=["eplusout.sql"],
         )
 
+    lb_time_range = _build_time_range(
+        period,
+        sql=sql,
+        collections=used_collections,
+        observed_months=sorted(observed_months) if observed_months else None,
+    )
+    _add_partial_period_warning(warnings, period=period, time_range=lb_time_range, kind_label="load_balance")
     return _result(
         manifest_target=manifest_target,
         run_target=record.get("target") or run_target,
@@ -1139,17 +1654,18 @@ def _load_balance(
         period=period,
         scope=scope,
         metrics=metrics,
-        sources=[_source(root, record, "sql")],
+        sources=[_source(root, record, "sql") | {"path": sql_file_rel, "exists": True}],
         aggregation={
             "method": "honeybee_energy.result.loadbalance.LoadBalance",
             "conversion": "Thermal balance gains are positive and cooling/heat losses are negative.",
-            "time_range": _time_range(period, list(getattr(sql, "run_period_names", ()) or ())),
+            "time_range": lb_time_range,
         },
         warnings=warnings,
         extra={
             "load_balance": terms_map,
             "matched_room_count": len(lb.rooms),
             "floor_area": floor_area,
+            "floor_area_unit": area_unit,
             "units_system": lb.units,
         },
     )
@@ -1245,8 +1761,13 @@ def _unmet_hours(
         ("occupied_cooling", "Zone Cooling Setpoint Not Met While Occupied Time"),
     )
     available = set(getattr(sql, "available_outputs", ()) or ())
+    sql_file_rel = to_posix_relative(_sql_path, root)
     hourly_zones: dict[str, dict[str, Any]] = {}
     hourly_totals: dict[str, Any] = {}
+    hourly_months: dict[str, list[int]] = {}
+    hourly_missing: dict[str, int] = {}
+    used_collections: list[Any] = []
+    observed_months: set[int] = set()
     for key, var_name in hourly_var_names:
         if var_name not in available:
             continue
@@ -1257,24 +1778,44 @@ def _unmet_hours(
         ]
         if not colls:
             continue
-        for coll in colls:
-            z_name = _collection_scope(coll) or "Facility"
-            z_entry = hourly_zones.setdefault(z_name, {})
-            if period == "annual":
-                z_entry[key] = sum(_numeric(coll))
-            else:
-                z_entry[key] = _monthly(coll)
+        used_collections.extend(colls)
+        cat_missing = 0
         if period == "annual":
-            hourly_totals[key] = sum(sum(_numeric(coll)) for coll in colls)
-        else:
-            monthly_sum: list[float] = []
+            total_val = 0.0
+            valid_count = 0
             for coll in colls:
-                m_vals = _monthly(coll)
-                if len(monthly_sum) < len(m_vals):
-                    monthly_sum.extend([0.0] * (len(m_vals) - len(monthly_sum)))
-                for idx, val in enumerate(m_vals):
-                    monthly_sum[idx] += val
-            hourly_totals[key] = monthly_sum
+                nums, miss = _finite_numeric(coll)
+                cat_missing += miss
+                if not nums:
+                    continue
+                z_name = _collection_scope(coll) or "Facility"
+                z_entry = hourly_zones.setdefault(z_name, {})
+                coll_sum = sum(nums)
+                z_entry[key] = coll_sum
+                total_val += coll_sum
+                valid_count += len(nums)
+            if valid_count > 0:
+                hourly_totals[key] = total_val
+                hourly_missing[key] = cat_missing
+        else:
+            totals_by_month: dict[int, float] = {}
+            for coll in colls:
+                month_map, miss = _monthly_by_month(coll)
+                cat_missing += miss
+                if not month_map:
+                    continue
+                z_name = _collection_scope(coll) or "Facility"
+                z_entry = hourly_zones.setdefault(z_name, {})
+                z_months = sorted(month_map)
+                z_entry[key] = [month_map[month] for month in z_months]
+                for month_num, month_val in month_map.items():
+                    totals_by_month[month_num] = totals_by_month.get(month_num, 0.0) + month_val
+            if totals_by_month:
+                ordered = sorted(totals_by_month)
+                hourly_months[key] = ordered
+                hourly_totals[key] = [totals_by_month[month] for month in ordered]
+                hourly_missing[key] = cat_missing
+                observed_months.update(ordered)
 
     if not facility_summary and not zone_tabular and not hourly_totals:
         return _blocked(
@@ -1292,6 +1833,15 @@ def _unmet_hours(
             ),
             required=["eplusout.sql"],
         )
+
+    unmet_time_range = _build_time_range(
+        period,
+        sql=sql,
+        collections=used_collections or None,
+        observed_months=sorted(observed_months) if observed_months else None,
+        prefer_non_design_periods=(period == "annual" and not used_collections),
+    )
+    _add_partial_period_warning(warnings, period=period, time_range=unmet_time_range, kind_label="unmet_hours")
 
     metrics: list[dict[str, Any]] = []
     if period == "annual":
@@ -1317,35 +1867,50 @@ def _unmet_hours(
                 hourly_totals.get("occupied_cooling"),
             ),
         )
-        for name, val in (
-            ("heating_unmet_hours", heating_val),
-            ("cooling_unmet_hours", cooling_val),
-            ("occupied_heating_unmet_hours", occ_heating_val),
-            ("occupied_cooling_unmet_hours", occ_cooling_val),
+        for name, key, val in (
+            ("heating_unmet_hours", "heating", heating_val),
+            ("cooling_unmet_hours", "cooling", cooling_val),
+            ("occupied_heating_unmet_hours", "occupied_heating", occ_heating_val),
+            ("occupied_cooling_unmet_hours", "occupied_cooling", occ_cooling_val),
         ):
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if _is_finite_number(val):
                 metrics.append(
-                    {
-                        "name": name,
-                        "value": float(val),
-                        "unit": "hr",
-                        "period": "annual",
-                        "source_output": "sql",
-                        "aggregation": "SQL tabular and/or hourly unmet hours",
-                    }
+                    _build_metric(
+                        name=name,
+                        raw_value=float(val),
+                        source_unit="hr",
+                        unit_preference=None,
+                        period="annual",
+                        aggregation="SQL tabular and/or hourly unmet hours",
+                        warnings=warnings,
+                        source_file=sql_file_rel,
+                        time_range=unmet_time_range,
+                        missing_count=hourly_missing.get(key, 0),
+                        extra={"source_output": "sql"},
+                    )
                 )
     else:
         for key, vals in hourly_totals.items():
+            ordered = hourly_months.get(key) or list(range(1, len(vals) + 1))
             metrics.append(
-                {
-                    "name": f"{key}_unmet_hours",
-                    "value": vals,
-                    "unit": "hr",
-                    "period": "monthly",
-                    "months": list(range(1, len(vals) + 1)),
-                    "source_output": "sql",
-                    "aggregation": "monthly sum across matching zones",
-                }
+                _build_metric(
+                    name=f"{key}_unmet_hours",
+                    raw_value=vals,
+                    source_unit="hr",
+                    unit_preference=None,
+                    period="monthly",
+                    aggregation="monthly sum across matching zones",
+                    warnings=warnings,
+                    source_file=sql_file_rel,
+                    time_range=_build_time_range(
+                        period,
+                        sql=sql,
+                        collections=used_collections or None,
+                        observed_months=ordered,
+                    ),
+                    missing_count=hourly_missing.get(key, 0),
+                    extra={"source_output": "sql", "months": ordered},
+                )
             )
 
     return _result(
@@ -1356,11 +1921,11 @@ def _unmet_hours(
         period=period,
         scope=scope,
         metrics=metrics,
-        sources=[_source(root, record, "sql")],
+        sources=[_source(root, record, "sql") | {"path": sql_file_rel, "exists": True}],
         aggregation={
             "method": "tabular_and_hourly_sql",
             "conversion": "Values are reported in hours (hr).",
-            "time_range": _time_range(period),
+            "time_range": unmet_time_range,
         },
         warnings=warnings,
         extra={
@@ -1517,23 +2082,36 @@ def _emissions(
             required=["eplusout.sql"],
         )
 
+    sql_file_rel = to_posix_relative(sql_path, root)
+    warnings: list[str] = []
+    em_time_range = _build_time_range(period, sql=sql, prefer_non_design_periods=True)
+    _add_partial_period_warning(warnings, period=period, time_range=em_time_range, kind_label="emissions")
+    ci_unit = "kgCO2/m²·yr" if em_time_range.get("is_annual") is not False else "kgCO2/m²"
     metrics = [
-        {
-            "name": "carbon_intensity",
-            "value": payload["carbon_intensity"],
-            "unit": "kgCO2/m²·yr",
-            "period": "annual",
-            "source_output": "sql",
-            "aggregation": "emissions_from_sql",
-        },
-        {
-            "name": "total_carbon",
-            "value": payload["total_carbon"],
-            "unit": "kgCO2",
-            "period": "annual",
-            "source_output": "sql",
-            "aggregation": "emissions_from_sql",
-        },
+        _build_metric(
+            name="carbon_intensity",
+            raw_value=float(payload["carbon_intensity"]),
+            source_unit=ci_unit,
+            unit_preference=None,
+            period="annual",
+            aggregation="emissions_from_sql",
+            warnings=warnings,
+            source_file=sql_file_rel,
+            time_range=em_time_range,
+            extra={"source_output": "sql"},
+        ),
+        _build_metric(
+            name="total_carbon",
+            raw_value=float(payload["total_carbon"]),
+            source_unit="kgCO2",
+            unit_preference=None,
+            period="annual",
+            aggregation="emissions_from_sql",
+            warnings=warnings,
+            source_file=sql_file_rel,
+            time_range=em_time_range,
+            extra={"source_output": "sql"},
+        ),
     ]
     return _result(
         manifest_target=manifest_target,
@@ -1543,13 +2121,13 @@ def _emissions(
         period=period,
         scope=scope,
         metrics=metrics,
-        sources=[_source(root, record, "sql")],
+        sources=[_source(root, record, "sql") | {"path": sql_file_rel, "exists": True}],
         aggregation={
             "method": "honeybee_energy.result.emissions.emissions_from_sql",
             "conversion": f"electricity_emissions={grid_factor} kgCO2/MWh",
-            "time_range": _time_range(period),
+            "time_range": em_time_range,
         },
-        warnings=[],
+        warnings=warnings,
         extra={
             "emissions": {
                 **payload,
@@ -1617,8 +2195,12 @@ def _generation(
             required=["eplusout.sql"],
         )
 
+    sql_file_rel = to_posix_relative(sql_path, root)
     metrics: list[dict[str, Any]] = []
+    used_collections: list[Any] = []
+    observed_months: set[int] = set()
     if period == "annual":
+        gen_time_range = _build_time_range(period, sql=sql, prefer_non_design_periods=True)
         for key in (
             "total_production",
             "total_consumption",
@@ -1626,48 +2208,54 @@ def _generation(
             "production_surplus_sold",
             "consumption_purchased",
         ):
-            converted, unit, conversion, warning = _convert(
-                float(summary_dict[key]), "kWh", unit_preference
-            )
-            if warning and warning not in warnings:
-                warnings.append(warning)
+            raw_val = summary_dict.get(key)
+            if not _is_finite_number(raw_val):
+                continue
             metrics.append(
-                {
-                    "name": key,
-                    "value": converted,
-                    "unit": unit,
-                    "period": "annual",
-                    "source_output": "sql",
-                    "aggregation": "generation_summary_from_sql",
-                    "conversion": conversion,
-                }
+                _build_metric(
+                    name=key,
+                    raw_value=float(raw_val),
+                    source_unit="kWh",
+                    unit_preference=unit_preference,
+                    period="annual",
+                    aggregation="generation_summary_from_sql",
+                    warnings=warnings,
+                    source_file=sql_file_rel,
+                    time_range=gen_time_range,
+                    extra={"source_output": "sql"},
+                )
             )
     else:
         for key, coll in (("production", prod_coll), ("consumption", cons_coll)):
             if coll is None or isinstance(coll, (int, float)):
                 continue
-            m_vals = _monthly(coll)
-            if not m_vals:
+            month_map, missing_count = _monthly_by_month(coll)
+            if not month_map:
                 continue
-            converted_vals: list[float] = []
-            unit = "kWh"
-            conversion = {"source_unit": "kWh", "target_unit": "kWh", "factor": 1.0}
-            for mv in m_vals:
-                c_val, unit, conversion, warning = _convert(mv, "kWh", unit_preference)
-                converted_vals.append(c_val)
-                if warning and warning not in warnings:
-                    warnings.append(warning)
+            ordered_months = sorted(month_map)
+            observed_months.update(ordered_months)
+            used_collections.append(coll)
+            coll_unit = _collection_unit(coll, "kWh")
+            coll_time_range = _build_time_range(
+                period,
+                sql=sql,
+                collections=[coll],
+                observed_months=ordered_months,
+            )
             metrics.append(
-                {
-                    "name": key,
-                    "value": converted_vals,
-                    "unit": unit,
-                    "period": "monthly",
-                    "months": list(range(1, len(converted_vals) + 1)),
-                    "source_output": "sql",
-                    "aggregation": "monthly sum from generation_data_from_sql",
-                    "conversion": conversion,
-                }
+                _build_metric(
+                    name=key,
+                    raw_value=[month_map[month] for month in ordered_months],
+                    source_unit=coll_unit,
+                    unit_preference=unit_preference,
+                    period="monthly",
+                    aggregation="monthly sum from generation_data_from_sql",
+                    warnings=warnings,
+                    source_file=sql_file_rel,
+                    time_range=coll_time_range,
+                    missing_count=missing_count,
+                    extra={"source_output": "sql", "months": ordered_months},
+                )
             )
         if not metrics:
             return _blocked(
@@ -1682,7 +2270,14 @@ def _generation(
                 reason="Monthly generation timeseries outputs were not found in SQL.",
                 required=["Facility Total Produced Electricity Energy", "Facility Net Purchased Electricity Energy"],
             )
+        gen_time_range = _build_time_range(
+            period,
+            sql=sql,
+            collections=used_collections,
+            observed_months=sorted(observed_months),
+        )
 
+    _add_partial_period_warning(warnings, period=period, time_range=gen_time_range, kind_label="generation")
     return _result(
         manifest_target=manifest_target,
         run_target=record.get("target") or run_target,
@@ -1691,11 +2286,11 @@ def _generation(
         period=period,
         scope=scope,
         metrics=metrics,
-        sources=[_source(root, record, "sql")],
+        sources=[_source(root, record, "sql") | {"path": sql_file_rel, "exists": True}],
         aggregation={
             "method": "honeybee_energy.result.generation",
             "conversion": "Negative values represent electricity consumption or grid purchases.",
-            "time_range": _time_range(period),
+            "time_range": gen_time_range,
         },
         warnings=warnings,
         extra={"generation": summary_dict},
@@ -1754,8 +2349,9 @@ def summarize_energy_results(
     normalized_period = _period(period)
     root = _garden_root(garden_root)
     manifest = GardenManifest.read(root)
-    resolved_run_id = _run_id_from_target_or_value(run_target=resolved_target, run_id=run_id)
-    record = _run_record_by_id(root, resolved_run_id)
+    resolved_run_id, record = _ENERGY_RUNS.resolve_record(
+        root, resolved_target, run_id, garden_id=manifest.garden_id
+    )
 
     if kind == "tabular":
         from garden.run_energy.results import read_energy_tabular_data

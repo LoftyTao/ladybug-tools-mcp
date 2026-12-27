@@ -22,7 +22,7 @@ from garden.ladybug_tools_config import (
 )
 from garden.manifest import GardenManifest
 from garden.paths import to_posix_relative
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 CONFIG_NEXT_TOOL = "LB_Get_Runtime_Config"
 DEFAULT_LOCAL_RUNTIME_NETWORK_POLICY = {

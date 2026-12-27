@@ -18,10 +18,11 @@ from ladybug.location import Location
 from ladybug.wea import Wea
 from ladybug_radiance.skymatrix import SkyMatrix
 
-from garden.manifest import GardenManifest, utc_now_iso
+from garden.manifest import GardenManifest
 from garden.paths import slugify_name, to_posix_relative
+from garden.radiance._common import _register_artifact, _validate_target_garden
 from garden.run_energy.config import WEATHER_TARGET_TYPE
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 
 WEA_TARGET_TYPE = "wea_file"
 WEA_ARTIFACT_TYPE = "wea_file"
@@ -64,24 +65,6 @@ def _normalize_sky_matrix_output_subdir(output_subdir: str) -> str:
     return normalized_subdir
 
 
-def _register_artifact(
-    manifest: GardenManifest,
-    *,
-    artifact_type: str,
-    name: str,
-    path: str,
-    source: dict[str, Any],
-) -> dict[str, Any]:
-    record = {
-        "artifact_type": artifact_type,
-        "name": name,
-        "path": path,
-        "source": source,
-        "created_at": utc_now_iso(),
-    }
-    return manifest.upsert_artifact(record)
-
-
 def _target(
     *,
     manifest: GardenManifest,
@@ -101,17 +84,6 @@ def _target(
     if metadata:
         target.update(metadata)
     return target
-
-
-def _validate_target_garden(
-    *,
-    target: dict[str, Any],
-    manifest: GardenManifest,
-    field_name: str,
-) -> None:
-    garden_id = target.get("garden_id")
-    if garden_id != manifest.garden_id:
-        raise ValueError(f"{field_name} belongs to a different Garden.")
 
 
 def _garden_relative_path(garden_root: Path, path_value: str, *, field_name: str) -> Path:

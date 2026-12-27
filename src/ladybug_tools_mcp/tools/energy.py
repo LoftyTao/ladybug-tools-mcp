@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import LOCAL_MODIFY, LOCAL_WRITE
 from ladybug_tools_mcp.contracts import (
     BuildingModelTargetRef,
     BuildingObjectTargetRef,
@@ -71,6 +72,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_Material",
+        annotations=LOCAL_WRITE,
         description=(
             "Create any Honeybee Energy material layer dispatched by material_type: opaque, "
             "opaque_no_mass, vegetation, simple_glazing, window_glazing, window_gas, "
@@ -157,6 +159,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_Construction",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Honeybee Energy construction dispatched by construction_type: opaque, "
             "window, window_shade, window_dynamic, shade, or air_boundary. For opaque constructions "
@@ -309,6 +312,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_Construction_Set",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a saved Honeybee Energy ConstructionSet, the envelope default set for wall, "
             "floor, roof/ceiling, aperture, door, shade, and air-boundary constructions. Start "
@@ -447,6 +451,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_Load",
+        annotations=LOCAL_WRITE,
         description=(
             "Create any Honeybee Energy internal-gain load, outdoor-air/infiltration load, "
             "thermostat/humidistat Setpoint, VentilationFan, Process load, ExhaustAir (when "
@@ -525,6 +530,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_Program_Type",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Honeybee Energy ProgramType, the room program bundle for occupancy, "
             "lighting, equipment, service hot water, infiltration, ventilation, and setpoints. "
@@ -644,6 +650,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_Schedule_Ruleset",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a Honeybee Energy schedule resource dispatched by schedule_type: 'ruleset' "
             "(ScheduleRuleset, default), 'fixed_interval' (ScheduleFixedInterval), or 'type_limit' "
@@ -900,6 +907,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_HVAC_Template",
+        annotations=LOCAL_WRITE,
         description=(
             "Search Honeybee Energy HVAC templates (when return_object=false or identifier is "
             "omitted) or create an IdealAirSystem, SHWSystem, or standards-template HVAC (allair, "
@@ -1074,6 +1082,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Create_PV_Or_Load_Center",
+        annotations=LOCAL_WRITE,
         description=(
             "Create Honeybee Energy PVProperties (for shade-attached photovoltaic generation via "
             "HB_Edit_Objects (pv_properties) or ElectricLoadCenter (for model-level inverter "
@@ -1137,6 +1146,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="EP_Setup_Room_Energy_Controls",
+        annotations=LOCAL_MODIFY,
         description=(
             "Configure or clear room-level Honeybee Energy controls on a Garden model via "
             "control_type: simple_ventilation (operable-window/door VentilationOpening and "

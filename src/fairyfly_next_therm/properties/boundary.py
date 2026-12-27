@@ -72,10 +72,7 @@ class BoundaryThermProperties(object):
     @u_factor_tag.setter
     def u_factor_tag(self, value):
         if value is not None:
-            try:
-                value = str(value)
-            except UnicodeEncodeError:  # Python 2 machine lacking the character set
-                pass  # keep it as unicode
+            value = str(value)
         self._u_factor_tag = value
 
     @classmethod

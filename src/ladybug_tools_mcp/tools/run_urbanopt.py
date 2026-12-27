@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     ArtifactTargetRef,
@@ -25,6 +26,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_URBANopt_Prepare_Project",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Prepare a Garden-managed URBANopt project folder from a Dragonfly "
             "feature GeoJSON artifact. Supports workflow_mode='energy' (Energy "
@@ -105,6 +107,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_URBANopt_Start_Simulation",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Start an URBANopt Energy or DES simulation from a feature GeoJSON "
             "target and scenario CSV target (plus prepared_project_target when "
@@ -195,6 +198,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_URBANopt_Read_Results",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Generate (via run_default_report) and read URBANopt default scenario reports "
             "(default_scenario_report.json/.csv) plus per-building EnergyPlus SQL summaries "

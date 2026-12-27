@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 from pathlib import Path
 import sqlite3
 from statistics import mean
@@ -13,27 +12,19 @@ from honeybee_energy.result.match import match_faces_to_data, match_rooms_to_dat
 from honeybee_energy.result.osw import OSW
 from honeybee_energy.result.rdd import RDD
 from honeybee_energy.result.zsz import ZSZ
-import ladybug_vtk._extend_visualization_set  # noqa: F401
-from ladybug.hourlyplot import HourlyPlot
-from ladybug.monthlychart import MonthlyChart
 from ladybug.sql import SQLiteResult
-from ladybug_display.extension.hourlyplot import hourly_plot_to_vis_set
-from ladybug_display.extension.monthlychart import monthly_chart_to_vis_set
 
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_report
 from garden.data_collection import save_data_collection
 from garden.honeybee_core.model_io import load_honeybee_model, resolve_model_target
-from garden.manifest import GardenManifest, utc_now_iso
-from garden.paths import slugify_name, to_posix_relative
+from garden.manifest import GardenManifest
+from garden.paths import to_posix_relative
 from garden.run_energy.annual import (
     _absolute_output_path,
-    _run_id_from_target_or_value,
-    _run_record_by_id,
+    _ENERGY_RUNS,
 )
 from garden.run_energy.output_requests import read_energy_output_request
 
-HOURLY_PLOT_HTML_ARTIFACT_TYPE = "energy_result_hourly_plot_html"
-MONTHLY_CHART_HTML_ARTIFACT_TYPE = "energy_result_monthly_chart_html"
 MAX_RESULT_OUTPUTS = 25
 MAX_RESULT_COLLECTIONS = 50
 MAX_RESULT_INLINE_VALUES = 1024
@@ -60,12 +51,7 @@ def _sql_result(
     run_target: dict[str, Any] | None,
     run_id: str | None,
 ) -> tuple[str, Path, Any, dict[str, Any]]:
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(garden_root, resolved_run_id)
-    target_garden = (run_target or {}).get("garden_id")
-    record_garden = (record.get("target") or {}).get("garden_id")
-    if target_garden and record_garden and target_garden != record_garden:
-        raise ValueError("The Energy run target belongs to a different Garden.")
+    resolved_run_id, record = _ENERGY_RUNS.resolve_record(garden_root, run_target, run_id)
     if record.get("recipe") in {"openstudio_osm", "energyplus_idf"} and record.get("status") != "completed":
         raise ValueError(f"Energy file run {resolved_run_id} has not completed successfully.")
     sql_path = _absolute_output_path(garden_root, record, "sql")
@@ -706,159 +692,6 @@ def read_energy_result_data(
     return response
 
 
-def _inject_html_legend(
-    html_path: Path,
-    *,
-    title: str,
-    labels: list[str],
-) -> None:
-    if not labels:
-        return
-    colors = [
-        "#2f6fbb",
-        "#d55e00",
-        "#009e73",
-        "#cc79a7",
-        "#f0ad00",
-        "#56b4e9",
-        "#6f4bb2",
-        "#7a7a7a",
-    ]
-    items = "\n".join(
-        (
-            '<div style="display:flex;align-items:center;gap:6px;margin:2px 0;">'
-            f'<span style="width:12px;height:12px;background:{colors[index % len(colors)]};'
-            'display:inline-block;border-radius:2px;"></span>'
-            f"<span>{html.escape(label)}</span></div>"
-        )
-        for index, label in enumerate(labels)
-    )
-    overlay = (
-        '<div id="lbt-mcp-series-legend" style="position:fixed;right:16px;top:16px;'
-        "z-index:9999;background:rgba(255,255,255,0.92);border:1px solid #c9c9c9;"
-        "border-radius:4px;padding:10px 12px;font-family:Arial,sans-serif;"
-        'font-size:12px;line-height:1.35;color:#222;max-width:280px;">'
-        f'<div style="font-weight:600;margin-bottom:6px;">{html.escape(title)}</div>'
-        f"{items}</div>"
-    )
-    text = html_path.read_text(encoding="utf-8", errors="replace")
-    if "</body>" in text:
-        text = text.replace("</body>", overlay + "\n</body>", 1)
-    else:
-        text += "\n" + overlay
-    html_path.write_text(text, encoding="utf-8")
-
-
-def _register_artifact(
-    manifest: GardenManifest,
-    *,
-    artifact_type: str,
-    name: str,
-    path: str,
-    source: dict[str, Any],
-) -> dict[str, Any]:
-    record = {
-        "artifact_type": artifact_type,
-        "name": name,
-        "path": path,
-        "source": source,
-        "created_at": utc_now_iso(),
-    }
-    return manifest.upsert_artifact(record)
-
-
-def energy_result_hourly_plot_to_html(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-    output_name: str,
-    collection_index: int = 0,
-    name: str = "energy_result_hourly_plot",
-    output_subdir: str = "artifacts/energy/results/html",
-) -> dict[str, Any]:
-    """Export one Energy SQL DataCollection as an HourlyPlot HTML artifact."""
-    garden_root_path = _garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_run_id, sql_path, sql, _record = _sql_result(
-        garden_root=garden_root_path,
-        run_target=run_target,
-        run_id=run_id,
-    )
-    collections = _data_collections(sql, output_name, None)
-    if not collections:
-        raise ValueError(
-            f"No DataCollections found for output: {output_name}. "
-            f"{_available_output_name_message(sql)}"
-        )
-    if collection_index < 0 or collection_index >= len(collections):
-        raise ValueError(
-            "collection_index is outside the returned DataCollection range."
-        )
-    collection = collections[collection_index]
-    collection_summary = _collection_summary(
-        collection,
-        output_name=output_name,
-        include_values=True,
-        max_values=24,
-    )
-    output_dir = (garden_root_path / output_subdir).resolve()
-    output_dir.relative_to(garden_root_path)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = slugify_name(name)
-    html_path = output_dir / f"{safe_name}.html"
-    try:
-        hourly_plot = HourlyPlot(collection)
-        vis_set = hourly_plot_to_vis_set(hourly_plot)
-        exported = Path(
-            vis_set.to_html(
-                output_folder=str(output_dir),
-                file_name=safe_name,
-                open=False,
-            )
-        ).resolve()
-        html_path = exported
-    except Exception as exc:
-        raise ValueError(f"Ladybug HourlyPlot export failed: {exc}") from exc
-
-    html_path.relative_to(garden_root_path)
-    artifact_path = to_posix_relative(html_path, garden_root_path)
-    source = {
-        "run_id": resolved_run_id,
-        "sql_path": to_posix_relative(sql_path, garden_root_path),
-        "output_name": output_name,
-        "collection_index": collection_index,
-    }
-    artifact = _register_artifact(
-        manifest,
-        artifact_type=HOURLY_PLOT_HTML_ARTIFACT_TYPE,
-        name=safe_name,
-        path=artifact_path,
-        source=source,
-    )
-    manifest.write(garden_root_path)
-    return {
-        "artifact_receipt": make_artifact_receipt(
-            status="persisted",
-            garden_id=manifest.garden_id,
-            artifact_type=HOURLY_PLOT_HTML_ARTIFACT_TYPE,
-            artifact_path=artifact_path,
-            absolute_path=str(html_path),
-            source=source,
-        ),
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "artifact": artifact,
-            "exists": html_path.is_file(),
-            "data_collection": collection_summary,
-        },
-        "report": make_report(
-            status="ok",
-            message="Energy result hourly plot HTML artifact exported.",
-        ),
-    }
-
-
 def _monthly_chart_series(
     *,
     sql: Any,
@@ -924,128 +757,6 @@ def _monthly_chart_series(
     return collections, summaries
 
 
-def energy_result_monthly_chart_to_html(
-    *,
-    garden_root: str,
-    series: list[dict[str, Any]],
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-    time_interval: str = "as_is",
-    chart_title: str | None = None,
-    y_axis_title: str | None = None,
-    stack: bool = False,
-    percentile: float = 34,
-    time_marks: bool = False,
-    name: str = "energy_result_monthly_chart",
-    output_subdir: str = "artifacts/energy/results/html",
-) -> dict[str, Any]:
-    """Export SQL result DataCollections as a monthly chart HTML artifact."""
-    garden_root_path = _garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_run_id, sql_path, sql, _record = _sql_result(
-        garden_root=garden_root_path,
-        run_target=run_target,
-        run_id=run_id,
-    )
-    collections, series_summaries = _monthly_chart_series(
-        sql=sql,
-        series=series,
-        time_interval=time_interval,
-    )
-    output_dir = (garden_root_path / output_subdir).resolve()
-    output_dir.relative_to(garden_root_path)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = slugify_name(name)
-    chart = MonthlyChart(
-        collections,
-        stack=stack,
-        percentile=percentile,
-    )
-    vis_set = monthly_chart_to_vis_set(
-        chart,
-        time_marks=time_marks,
-        global_title=chart_title,
-        y_axis_title=y_axis_title,
-    )
-    html_path = Path(
-        vis_set.to_html(
-            output_folder=str(output_dir),
-            file_name=safe_name,
-            open=False,
-        )
-    ).resolve()
-    html_path.relative_to(garden_root_path)
-    labels = [summary["label"] for summary in series_summaries]
-    _inject_html_legend(
-        html_path,
-        title=chart_title or "Series",
-        labels=labels,
-    )
-    artifact_path = to_posix_relative(html_path, garden_root_path)
-    source = {
-        "run_id": resolved_run_id,
-        "sql_path": to_posix_relative(sql_path, garden_root_path),
-        "series": [
-            {
-                "output_name": summary["output_name"],
-                "collection_index": summary["collection_index"],
-                "run_period_index": summary["run_period_index"],
-                "unit": summary["unit"],
-                "data_type": summary["data_type"],
-                "aggregation": summary["aggregation"],
-                "analysis_period": summary.get("analysis_period"),
-                "label": summary["label"],
-                "time_interval": summary["time_interval"],
-            }
-            for summary in series_summaries
-        ],
-        "time_interval": time_interval,
-        "chart_title": chart_title,
-        "y_axis_title": y_axis_title,
-        "stack": stack,
-        "percentile": percentile,
-        "time_marks": time_marks,
-    }
-    artifact = _register_artifact(
-        manifest,
-        artifact_type=MONTHLY_CHART_HTML_ARTIFACT_TYPE,
-        name=safe_name,
-        path=artifact_path,
-        source=source,
-    )
-    manifest.write(garden_root_path)
-    return {
-        "artifact_receipt": make_artifact_receipt(
-            status="persisted",
-            garden_id=manifest.garden_id,
-            artifact_type=MONTHLY_CHART_HTML_ARTIFACT_TYPE,
-            artifact_path=artifact_path,
-            absolute_path=str(html_path),
-            source=source,
-        ),
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "artifact": artifact,
-            "exists": html_path.is_file(),
-            "run_id": resolved_run_id,
-            "sql_path": to_posix_relative(sql_path, garden_root_path),
-            "time_interval": time_interval,
-            "time_interval_guidance": _time_interval_guidance(
-                time_interval,
-                data_type=(
-                    series_summaries[0].get("data_type") if series_summaries else None
-                ),
-            ),
-            "chart_title": chart_title,
-            "series": series_summaries,
-        },
-        "report": make_report(
-            status="ok",
-            message="Energy result monthly chart HTML artifact exported.",
-        ),
-    }
-
-
 def _sizing_matches(value: str, query: str | None) -> bool:
     return query is None or query.strip().lower() in value.lower()
 
@@ -1084,8 +795,7 @@ def read_energy_sizing(
             "sizing_category must be zone, component, heating, or cooling."
         )
     root = _garden_root(garden_root)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(root, resolved_run_id)
+    resolved_run_id, record = _ENERGY_RUNS.resolve_record(root, run_target, run_id)
     if record.get("status") != "completed":
         return _sizing_blocker(resolved_run_id, "Sizing results require a completed Energy run.")
     try:
@@ -1373,70 +1083,6 @@ def _attach_geometry_matches(
     }
 
 
-def match_energy_results_to_rooms(
-    *,
-    garden_root: str,
-    output_name: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-    model_target: dict[str, Any] | None = None,
-    run_period_index: int | None = None,
-    invert_multiplier: bool = False,
-    space_based: bool = False,
-    zone_correct_mult: bool = True,
-    include_values: bool = False,
-    max_values: int = 24,
-    max_collections: int = 50,
-    save_data_collections: bool = False,
-) -> dict[str, Any]:
-    """Match EnergyPlus zone/system SQL DataCollections to Honeybee Model Rooms."""
-    return read_energy_result_data(
-        garden_root=garden_root,
-        run_target=run_target,
-        run_id=run_id,
-        output_name=output_name,
-        run_period_index=run_period_index,
-        include_values=include_values,
-        max_values=max_values,
-        max_collections=max_collections,
-        save_data_collections=save_data_collections,
-        match_to="rooms",
-        model_target=model_target,
-        invert_multiplier=invert_multiplier,
-        space_based=space_based,
-        zone_correct_mult=zone_correct_mult,
-    )
-
-
-def match_energy_results_to_faces(
-    *,
-    garden_root: str,
-    output_name: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-    model_target: dict[str, Any] | None = None,
-    run_period_index: int | None = None,
-    include_values: bool = False,
-    max_values: int = 24,
-    max_collections: int = 50,
-    save_data_collections: bool = False,
-) -> dict[str, Any]:
-    """Match EnergyPlus surface SQL DataCollections to Honeybee Model Faces/Apertures/Doors."""
-    return read_energy_result_data(
-        garden_root=garden_root,
-        run_target=run_target,
-        run_id=run_id,
-        output_name=output_name,
-        run_period_index=run_period_index,
-        include_values=include_values,
-        max_values=max_values,
-        max_collections=max_collections,
-        save_data_collections=save_data_collections,
-        match_to="faces",
-        model_target=model_target,
-    )
-
-
 def _list_sql_tabular_tables(sql_path: Path) -> list[dict[str, str]]:
     conn = sqlite3.connect(str(sql_path))
     try:
@@ -1601,8 +1247,7 @@ def read_energy_zsz(
         raise ValueError("max_results must be positive.")
     root = _garden_root(garden_root)
     manifest = GardenManifest.read(root)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(root, resolved_run_id)
+    resolved_run_id, record = _ENERGY_RUNS.resolve_record(root, run_target, run_id, garden_id=manifest.garden_id)
     zsz_path = _resolve_run_output_file(
         root,
         record,
@@ -1710,8 +1355,7 @@ def read_energy_rdd(
         raise ValueError("max_results must be positive.")
     root = _garden_root(garden_root)
     manifest = GardenManifest.read(root)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(root, resolved_run_id)
+    resolved_run_id, record = _ENERGY_RUNS.resolve_record(root, run_target, run_id, garden_id=manifest.garden_id)
     rdd_path = _resolve_run_output_file(
         root,
         record,
@@ -1772,8 +1416,7 @@ def read_energy_osw(
     """Parse OpenStudio Workflow (.osw) execution logs and measure step outcomes via OSW."""
     root = _garden_root(garden_root)
     manifest = GardenManifest.read(root)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(root, resolved_run_id)
+    resolved_run_id, record = _ENERGY_RUNS.resolve_record(root, run_target, run_id, garden_id=manifest.garden_id)
     osw_path = _resolve_run_output_file(
         root,
         record,

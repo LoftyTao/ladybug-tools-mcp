@@ -70,10 +70,7 @@ class _ThermConditionBase(object):
     @display_name.setter
     def display_name(self, value):
         if value is not None:
-            try:
-                value = str(value)
-            except UnicodeEncodeError:  # Python 2 machine lacking the character set
-                pass  # keep it as unicode
+            value = str(value)
         self._display_name = value
 
     @property
@@ -123,10 +120,7 @@ class _ThermConditionBase(object):
     @project_tag.setter
     def project_tag(self, value):
         if value is not None:
-            try:
-                value = str(value)
-            except UnicodeEncodeError:  # Python 2 machine lacking the character set
-                pass  # keep it as unicode
+            value = str(value)
         self._project_tag = value
 
     @property

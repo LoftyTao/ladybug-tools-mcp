@@ -50,7 +50,12 @@ from honeybee_energy.material.shade import (
     EnergyWindowMaterialShade,
 )
 
-from ladybug_tools_mcp.contracts import make_report
+from garden.energy._common import (
+    _library_object_dict_from_target,
+    _result,
+    _save_library_result,
+    _schedule_from_input,
+)
 from garden.energy._schemas import (
     INLINE_CONSTRUCTION_MODELS,
     InlineAirBoundaryConstructionSpec,
@@ -65,11 +70,7 @@ from garden.energy._schemas import (
     validate_inline_construction_dict,
     validate_material_params,
 )
-from garden.energy.programtypes import _schedule_from_input
-from garden.libraries.properties import (
-    get_garden_properties_library_object,
-    save_garden_properties_library_object,
-)
+from garden.libraries.properties import get_garden_properties_library_object
 
 
 OpaqueMaterial = EnergyMaterial | EnergyMaterialNoMass | EnergyMaterialVegetation
@@ -98,26 +99,6 @@ AnyConstruction = (
 )
 
 
-def _library_object_dict_from_target(
-    *,
-    garden_root: str | None,
-    data: Any,
-    field_name: str,
-    domain: str,
-    object_family: str,
-) -> Any:
-    if not isinstance(data, dict) or data.get("target_type") != "garden_properties_library_object":
-        return data
-    if garden_root is None:
-        raise ValueError(f"{field_name} target requires garden_root.")
-    if data.get("domain") != domain or data.get("object_family") != object_family:
-        raise ValueError(f"{field_name} target must reference {domain}:{object_family}.")
-    return get_garden_properties_library_object(
-        garden_root=garden_root,
-        target=data,
-    )["object_dict"]
-
-
 def _public_value(value: Any) -> Any:
     if hasattr(value, "identifier"):
         return value.identifier
@@ -141,39 +122,6 @@ def _add_existing_fields(target: dict[str, Any], obj: Any, fields: tuple[str, ..
     for field in fields:
         if hasattr(obj, field):
             target[field] = _public_value(getattr(obj, field))
-
-
-def _result(obj: Any, summary_view: dict[str, Any], message: str) -> dict[str, Any]:
-    return {
-        "object_dict": obj.to_dict(),
-        "summary_view": summary_view,
-        "report": make_report(status="ok", message=message),
-    }
-
-
-def _save_library_result(
-    result: dict[str, Any],
-    *,
-    garden_root: str | None,
-    object_family: str,
-    ready_for: str,
-    return_object_dict: bool,
-) -> dict[str, Any]:
-    if not garden_root:
-        return result
-    saved = save_garden_properties_library_object(
-        garden_root=garden_root,
-        domain="honeybee_energy",
-        object_family=object_family,
-        object_dict=result["object_dict"],
-    )
-    result["target"] = saved["target"]
-    result["persistence_receipt"] = saved["persistence_receipt"]
-    result["summary_view"]["target"] = saved["target"]
-    result["summary_view"]["ready_for"] = ready_for
-    if not return_object_dict:
-        result.pop("object_dict", None)
-    return result
 
 
 def _normalized_detail(return_detail: str) -> str:
@@ -1571,7 +1519,7 @@ def create_opaque_construction(
         ),
         garden_root=garden_root,
         object_family="construction",
-        ready_for="edit_honeybee_face.construction or create_wall_construction_set construction fields",
+        ready_for="edit_honeybee_face.construction or create_construction_set.wall_set",
         return_object_dict=return_object_dict,
     )
 
@@ -1619,7 +1567,7 @@ def create_window_construction(
         ),
         garden_root=garden_root,
         object_family="construction",
-        ready_for="edit_honeybee_aperture.construction or create_aperture_construction_set construction fields",
+        ready_for="edit_honeybee_aperture.construction or create_construction_set.aperture_set",
         return_object_dict=return_object_dict,
     )
 
@@ -1750,222 +1698,6 @@ def create_air_boundary_construction(
         ready_for="create_construction_set.air_boundary_construction",
         return_object_dict=return_object_dict,
     )
-
-
-def create_wall_construction_set(
-    *,
-    exterior_construction: dict[str, Any] | str | None = None,
-    interior_construction: dict[str, Any] | str | None = None,
-    ground_construction: dict[str, Any] | str | None = None,
-    garden_root: str | None = None,
-) -> dict[str, Any]:
-    """Create a Honeybee Energy WallConstructionSet intermediate object."""
-    subset = WallConstructionSet(
-        _construction_from_input(
-            exterior_construction,
-            field_name="exterior_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if exterior_construction is not None
-        else None,
-        _construction_from_input(
-            interior_construction,
-            field_name="interior_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if interior_construction is not None
-        else None,
-        _construction_from_input(
-            ground_construction,
-            field_name="ground_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if ground_construction is not None
-        else None,
-    )
-    return _result(subset, _subset_summary(subset), "Created WallConstructionSet.")
-
-
-def create_floor_construction_set(
-    *,
-    exterior_construction: dict[str, Any] | str | None = None,
-    interior_construction: dict[str, Any] | str | None = None,
-    ground_construction: dict[str, Any] | str | None = None,
-    garden_root: str | None = None,
-) -> dict[str, Any]:
-    """Create a Honeybee Energy FloorConstructionSet intermediate object."""
-    subset = FloorConstructionSet(
-        _construction_from_input(
-            exterior_construction,
-            field_name="exterior_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if exterior_construction is not None
-        else None,
-        _construction_from_input(
-            interior_construction,
-            field_name="interior_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if interior_construction is not None
-        else None,
-        _construction_from_input(
-            ground_construction,
-            field_name="ground_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if ground_construction is not None
-        else None,
-    )
-    return _result(subset, _subset_summary(subset), "Created FloorConstructionSet.")
-
-
-def create_roof_ceiling_construction_set(
-    *,
-    exterior_construction: dict[str, Any] | str | None = None,
-    interior_construction: dict[str, Any] | str | None = None,
-    ground_construction: dict[str, Any] | str | None = None,
-    garden_root: str | None = None,
-) -> dict[str, Any]:
-    """Create a Honeybee Energy RoofCeilingConstructionSet intermediate object."""
-    subset = RoofCeilingConstructionSet(
-        _construction_from_input(
-            exterior_construction,
-            field_name="exterior_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if exterior_construction is not None
-        else None,
-        _construction_from_input(
-            interior_construction,
-            field_name="interior_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if interior_construction is not None
-        else None,
-        _construction_from_input(
-            ground_construction,
-            field_name="ground_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if ground_construction is not None
-        else None,
-    )
-    return _result(
-        subset,
-        _subset_summary(subset),
-        "Created RoofCeilingConstructionSet.",
-    )
-
-
-def create_aperture_construction_set(
-    *,
-    window_construction: dict[str, Any] | str | None = None,
-    interior_construction: dict[str, Any] | str | None = None,
-    skylight_construction: dict[str, Any] | str | None = None,
-    operable_construction: dict[str, Any] | str | None = None,
-    garden_root: str | None = None,
-) -> dict[str, Any]:
-    """Create a Honeybee Energy ApertureConstructionSet intermediate object."""
-    subset = ApertureConstructionSet(
-        _construction_from_input(
-            window_construction,
-            field_name="window_construction",
-            expected_types=_WINDOW_CONSTRUCTION_TYPES,
-            garden_root=garden_root,
-        )
-        if window_construction is not None
-        else None,
-        _construction_from_input(
-            interior_construction,
-            field_name="interior_construction",
-            expected_types=_WINDOW_CONSTRUCTION_TYPES,
-            garden_root=garden_root,
-        )
-        if interior_construction is not None
-        else None,
-        _construction_from_input(
-            skylight_construction,
-            field_name="skylight_construction",
-            expected_types=_WINDOW_CONSTRUCTION_TYPES,
-            garden_root=garden_root,
-        )
-        if skylight_construction is not None
-        else None,
-        _construction_from_input(
-            operable_construction,
-            field_name="operable_construction",
-            expected_types=_WINDOW_CONSTRUCTION_TYPES,
-            garden_root=garden_root,
-        )
-        if operable_construction is not None
-        else None,
-    )
-    return _result(subset, _subset_summary(subset), "Created ApertureConstructionSet.")
-
-
-def create_door_construction_set(
-    *,
-    exterior_construction: dict[str, Any] | str | None = None,
-    interior_construction: dict[str, Any] | str | None = None,
-    exterior_glass_construction: dict[str, Any] | str | None = None,
-    interior_glass_construction: dict[str, Any] | str | None = None,
-    overhead_construction: dict[str, Any] | str | None = None,
-    garden_root: str | None = None,
-) -> dict[str, Any]:
-    """Create a Honeybee Energy DoorConstructionSet intermediate object."""
-    subset = DoorConstructionSet(
-        _construction_from_input(
-            exterior_construction,
-            field_name="exterior_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if exterior_construction is not None
-        else None,
-        _construction_from_input(
-            interior_construction,
-            field_name="interior_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if interior_construction is not None
-        else None,
-        _construction_from_input(
-            exterior_glass_construction,
-            field_name="exterior_glass_construction",
-            expected_types=_WINDOW_CONSTRUCTION_TYPES,
-            garden_root=garden_root,
-        )
-        if exterior_glass_construction is not None
-        else None,
-        _construction_from_input(
-            interior_glass_construction,
-            field_name="interior_glass_construction",
-            expected_types=_WINDOW_CONSTRUCTION_TYPES,
-            garden_root=garden_root,
-        )
-        if interior_glass_construction is not None
-        else None,
-        _construction_from_input(
-            overhead_construction,
-            field_name="overhead_construction",
-            expected_types=(OpaqueConstruction,),
-            garden_root=garden_root,
-        )
-        if overhead_construction is not None
-        else None,
-    )
-    return _result(subset, _subset_summary(subset), "Created DoorConstructionSet.")
 
 
 def create_construction_set(

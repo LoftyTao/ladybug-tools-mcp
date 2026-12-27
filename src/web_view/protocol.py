@@ -618,13 +618,13 @@ def _normalize_annotation(entry: dict[str, Any], *, default_garden_id: str, now:
     }
 
 
-def read_interaction_state(garden_root: str | Path) -> dict[str, Any]:
-    """Read ``tmp/web_view/interaction_state.json`` or return an empty default state."""
-    root, manifest = _resolve_garden(garden_root)
-    path = interaction_state_file_path(root)
-    data = _read_json_dict(path)
-    if data is None:
-        return _default_interaction_state(manifest)
+def _normalize_interaction_state(
+    data: dict[str, Any],
+    manifest: GardenManifest,
+    *,
+    strict_pid: bool,
+    refresh_timestamp: bool,
+) -> dict[str, Any]:
     now = utc_now_iso()
     selected = [
         _normalize_target_ref(item, default_garden_id=manifest.garden_id)
@@ -638,9 +638,11 @@ def read_interaction_state(garden_root: str | Path) -> dict[str, Any]:
     pending_intents = _normalize_dict_list(data.get("pending_intents"), field_name="pending_intents")
     viewer_pid = data.get("viewer_pid")
     if isinstance(viewer_pid, bool) or (viewer_pid is not None and not isinstance(viewer_pid, int)):
+        if strict_pid:
+            raise ValueError("interaction_state.viewer_pid must be an integer or None.")
         viewer_pid = None
     return {
-        "schema_version": str(data.get("schema_version") or SCHEMA_VERSION),
+        "schema_version": SCHEMA_VERSION if refresh_timestamp else str(data.get("schema_version") or SCHEMA_VERSION),
         "garden_id": str(data.get("garden_id") or manifest.garden_id),
         "selected_targets": selected,
         "annotations": annotations,
@@ -652,42 +654,27 @@ def read_interaction_state(garden_root: str | Path) -> dict[str, Any]:
         },
         "pending_intents": pending_intents,
         "viewer_pid": viewer_pid,
-        "updated_at": str(data.get("updated_at") or now),
+        "updated_at": now if refresh_timestamp else str(data.get("updated_at") or now),
     }
+
+
+def read_interaction_state(garden_root: str | Path) -> dict[str, Any]:
+    """Read ``tmp/web_view/interaction_state.json`` or return an empty default state."""
+    root, manifest = _resolve_garden(garden_root)
+    data = _read_json_dict(interaction_state_file_path(root))
+    if data is None:
+        return _default_interaction_state(manifest)
+    return _normalize_interaction_state(
+        data, manifest, strict_pid=False, refresh_timestamp=False
+    )
 
 
 def write_interaction_state(garden_root: str | Path, state: dict[str, Any]) -> dict[str, Any]:
     """Atomically validate and write ``tmp/web_view/interaction_state.json``."""
     root, manifest = _resolve_garden(garden_root)
-    now = utc_now_iso()
-    selected = [
-        _normalize_target_ref(item, default_garden_id=manifest.garden_id)
-        for item in _normalize_dict_list(state.get("selected_targets"), field_name="selected_targets")
-    ]
-    annotations = [
-        _normalize_annotation(item, default_garden_id=manifest.garden_id, now=now)
-        for item in _normalize_dict_list(state.get("annotations"), field_name="annotations")
-    ]
-    viewport = state.get("viewport") if isinstance(state.get("viewport"), dict) else {}
-    pending_intents = _normalize_dict_list(state.get("pending_intents"), field_name="pending_intents")
-    viewer_pid = state.get("viewer_pid")
-    if isinstance(viewer_pid, bool) or (viewer_pid is not None and not isinstance(viewer_pid, int)):
-        raise ValueError("interaction_state.viewer_pid must be an integer or None.")
-    payload = {
-        "schema_version": SCHEMA_VERSION,
-        "garden_id": str(state.get("garden_id") or manifest.garden_id),
-        "selected_targets": selected,
-        "annotations": annotations,
-        "viewport": {
-            "model_path": viewport.get("model_path"),
-            "color_by": viewport.get("color_by", "type"),
-            "camera": viewport.get("camera", "fit"),
-            "section": viewport.get("section"),
-        },
-        "pending_intents": pending_intents,
-        "viewer_pid": viewer_pid,
-        "updated_at": now,
-    }
+    payload = _normalize_interaction_state(
+        state, manifest, strict_pid=True, refresh_timestamp=True
+    )
     with garden_lock(root):
         write_json_file(interaction_state_file_path(root), payload, ensure_ascii=False)
     return payload

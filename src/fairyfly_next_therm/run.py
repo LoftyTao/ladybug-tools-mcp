@@ -4,14 +4,12 @@ from __future__ import division, unicode_literals
 
 import os
 import io
-import gc
 import json
 import hashlib
 import math
 import subprocess
 import sys
 import tempfile
-import threading
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -51,25 +49,12 @@ def _run_process(command, hide_console, timeout=3600):
         options['creationflags'] = getattr(
             subprocess, 'CREATE_NO_WINDOW', 0x08000000)
     process = subprocess.Popen(command, **options)
-    if sys.version_info[0] < 3:
-        output = []
-        worker = threading.Thread(
-            target=lambda: output.append(process.communicate()))
-        worker.daemon = True
-        worker.start()
-        worker.join(timeout)
-        if worker.is_alive():
-            process.kill()
-            worker.join()
-            raise RuntimeError('timed out after {} seconds'.format(timeout))
-        stdout, stderr = output[0]
-    else:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate()
-            raise RuntimeError('timed out after {} seconds'.format(timeout))
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise RuntimeError('timed out after {} seconds'.format(timeout))
     return process.returncode, _decode(stdout), _decode(stderr)
 
 
@@ -329,9 +314,6 @@ def run_model(model, directory=None, silent=False, simulation_par=None):
                 return thmz_file
             with zipfile.ZipFile(staged) as archive:
                 result = json.loads(archive.read('pyHygroTherm.json'))
-            if sys.version_info[0] < 3:
-                # IronPython can retain a ZIP file handle until collection.
-                gc.collect()
             error = result.get('energy_error_percent')
             if error is None or not 0 <= error <= 100:
                 raise ValueError('Energy error estimation did not produce a '
@@ -480,9 +462,6 @@ def run_thmz(thmz_file, silent=False):
                 raise ValueError('pyHygroTherm reported {!r}, expected {}. '
                                  'See {}.'.format(reported, result_file, log_file))
             _verify_result(result_file, input_digest, expected_tags)
-            if sys.version_info[0] < 3:
-                # Release ZIP readers before replacing their archive on Windows.
-                gc.collect()
             with open(thmz_file, 'rb') as source:
                 if hashlib.sha256(source.read()).hexdigest() != input_digest:
                     raise ValueError('Input THMZ changed during solving.')

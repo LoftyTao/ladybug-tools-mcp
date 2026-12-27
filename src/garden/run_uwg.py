@@ -23,7 +23,12 @@ from honeybee.config import folders as hb_folders
 from ladybug.dt import Date
 from ladybug.epw import EPW
 
-from garden.background import submit_worker_process
+from garden.background import (
+    _json_safe,
+    _record_worker_pid,
+    _worker_environment,
+    submit_worker_process,
+)
 
 from garden.dragonfly_core.model_io import load_dragonfly_model, resolve_model_target
 from garden.manifest import GardenManifest, utc_now_iso
@@ -35,7 +40,7 @@ from garden.paths import (
 )
 from garden.run_energy.config import make_garden_weather_target
 from garden.run_ledger import RunLedger, RunManager
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 
 UWG_DOMAIN = "dragonfly_uwg"
 UWG_ARTIFACT_DIR = Path("artifacts") / "uwg"
@@ -47,8 +52,6 @@ UWG_RUN_RECIPE = "urban_weather_generator"
 PARAMETERS_DIR = UWG_ARTIFACT_DIR / "parameters"
 UWG_JSON_DIR = UWG_ARTIFACT_DIR / "json"
 UWG_RUNS_DIR = Path("runs") / "uwg"
-UWG_RUN_INDEX = UWG_RUNS_DIR / "index.json"
-OUTPUT_NAMES = ("uwg_json", "morphed_epw", "weather_target", "stdio_log")
 UWG_CLI_TIMEOUT_SECONDS = 900
 
 _UWG_RUNS = RunManager(
@@ -57,7 +60,6 @@ _UWG_RUNS = RunManager(
     runs_dir=UWG_RUNS_DIR,
     default_recipe=UWG_RUN_RECIPE,
     allowed_recipes={UWG_RUN_RECIPE},
-    use_uuid_fallback=True,
     slug_lookup=True,
     validate_target_domain=False,
     missing_message="Pass run_target or run_id.",
@@ -81,9 +83,6 @@ _UWG_RUNS = RunManager(
     ),
     include_missing_public=True,
     ledger=RunLedger(
-        lock="file",
-        atomic=True,
-        recover_trailing_json=True,
         empty_is_empty=True,
         ensure_ascii=True,
     ),
@@ -406,38 +405,6 @@ def make_uwg_json_artifact_target(
 # ---------------------------------------------------------------------------
 
 
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, dict):
-        return {str(key): _json_safe(val) for key, val in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _worker_environment(garden_root: Path, run_dir: Path) -> dict[str, str]:
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    temp_dir = (garden_root / "tmp" / run_dir.name).resolve()
-    temp_dir.relative_to(garden_root)
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    env["TEMP"] = str(temp_dir)
-    env["TMP"] = str(temp_dir)
-    return env
-
-
-def _record_worker_pid(garden_root: Path, run_id: str, proc: Any) -> None:
-    worker_pid = getattr(proc, "pid", None)
-    if worker_pid is None:
-        return
-    current = _UWG_RUNS.get(garden_root, run_id)
-    if current is not None and current.get("worker_pid") is None:
-        current["worker_pid"] = worker_pid
-        _UWG_RUNS.upsert(garden_root, current)
-
-
 def _run_uwg_worker(**kwargs: Any) -> None:
     garden_root_path = require_garden_root(kwargs["garden_root"])
     run_id = str(kwargs["run_id"])
@@ -499,7 +466,6 @@ def run_uwg(
     simulation_parameter: dict[str, Any] | None = None,
     run_id: str | None = None,
     reload_old: bool = False,
-    silent: bool = True,
     validate_weather: bool = True,
 ) -> dict[str, Any]:
     """Run UWG synchronously and register the morphed EPW as a weather target."""
@@ -712,14 +678,13 @@ def start_uwg_run(
                     "simulation_parameter": simulation_parameter,
                     "run_id": normalized_run_id,
                     "reload_old": False,
-                    "silent": silent,
                     "validate_weather": False,
                 }
             ),
             cwd=garden_root_path,
             environment=_worker_environment(garden_root_path, run_dir),
         )
-        _record_worker_pid(garden_root_path, normalized_run_id, proc)
+        _record_worker_pid(_UWG_RUNS, garden_root_path, normalized_run_id, proc)
     except Exception as exc:
         record.update(_UWG_RUNS.failure_fields(str(exc), traceback.format_exc()))
         _UWG_RUNS.upsert(garden_root_path, record)
@@ -752,69 +717,6 @@ def start_uwg_run(
     summary_view["wait_seconds_requested"] = wait_seconds
     summary_view["wait_seconds_applied"] = applied_wait
     return result
-
-
-def get_uwg_run(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """Return a UWG run record."""
-    garden_root_path = require_garden_root(garden_root)
-    resolved_id = _UWG_RUNS.resolve_run_id(run_target, run_id)
-    record = _UWG_RUNS.require(garden_root_path, resolved_id)
-    return {
-        "target": record["target"],
-        "uwg_run_target": record["target"],
-        "summary_view": {"run": _public_run(record)},
-        "report": make_report(status="ok", message=f"Read UWG run: {resolved_id}"),
-    }
-
-
-def list_uwg_runs(
-    *,
-    garden_root: str,
-    status: str | None = None,
-) -> dict[str, Any]:
-    """List UWG run records."""
-    garden_root_path = require_garden_root(garden_root)
-    records = _UWG_RUNS.list(garden_root_path)
-    if status is not None:
-        records = [record for record in records if record.get("status") == status]
-    matches = [_public_run(record) for record in records]
-    return {
-        "matches": matches,
-        "summary_view": {"count": len(matches), "status": status},
-        "report": make_report(status="ok", message=f"Found {len(matches)} UWG run(s)."),
-    }
-
-
-def list_uwg_run_outputs(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """List UWG run outputs."""
-    garden_root_path = require_garden_root(garden_root)
-    resolved_id = _UWG_RUNS.resolve_run_id(run_target, run_id)
-    record = _UWG_RUNS.require(garden_root_path, resolved_id)
-    outputs = record.get("outputs") or {}
-    matches = []
-    for name in OUTPUT_NAMES:
-        value = outputs.get(name)
-        if value is None:
-            continue
-        if isinstance(value, dict) and value.get("target_type") == "weather_file":
-            matches.append({"name": name, "target": value, "exists": True})
-        else:
-            matches.append(value)
-    return {
-        "matches": matches,
-        "summary_view": {"run_id": resolved_id, "count": len(matches), "outputs": outputs},
-        "report": make_report(status="ok", message=f"Listed UWG outputs: {resolved_id}"),
-    }
 
 
 def _run_uwg_cli(
@@ -1045,9 +947,6 @@ __all__ = [
     "UWG_RUN_TARGET_TYPE",
     "create_uwg_simulation_parameter",
     "dragonfly_model_to_uwg",
-    "get_uwg_run",
-    "list_uwg_run_outputs",
-    "list_uwg_runs",
     "load_uwg_simulation_parameter",
     "make_uwg_json_artifact_target",
     "make_uwg_simulation_parameter_target",

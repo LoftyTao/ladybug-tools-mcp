@@ -4,22 +4,30 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
 import json
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
-import tomllib
 from typing import Any
-import urllib.request
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CACHE_DIR = REPO_ROOT / "build" / "offline-cache"
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from offline_bundle import (
+    DEFAULT_CACHE_DIR,
+    DEFAULT_MANIFEST,
+    REPO_ROOT,
+    ensure_cached_file,
+    read_project_version,
+    sha256_file,
+)
+
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "dist" / "windows-offline"
-DEFAULT_MANIFEST = REPO_ROOT / "scripts" / "distribution" / "runtime_manifest.windows-x64.json"
 DEFAULT_SOURCE_MANIFEST = REPO_ROOT / "licenses" / "SOURCE_MANIFEST.json"
 
 EXCLUDED_DIRS = {
@@ -39,7 +47,6 @@ EXCLUDED_DIRS = {
 EXCLUDED_PREFIXES = (
     "src/ironbug_bridge/bin/",
     "src/ironbug_bridge/obj/",
-    "src/web_view/vendor/",
     "rune_viewer/target/",
     "vendor/rune/.git/",
     "vendor/rune/target/",
@@ -77,73 +84,6 @@ INCLUDED_TOP_DIRS = (
     "scripts/distribution",
     "licenses",
 )
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _read_project_version() -> str:
-    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    return str(data["project"]["version"])
-
-
-def _inject_tls_store() -> None:
-    try:
-        import truststore  # type: ignore[import-not-found]
-
-        truststore.inject_into_ssl()
-    except Exception:
-        pass
-
-
-def _ensure_source_tarball(
-    *,
-    cache_dir: Path,
-    relpath: str,
-    url: str,
-    expected_sha256: str | None,
-    skip_downloads: bool,
-) -> Path:
-    dest = (cache_dir / relpath).resolve()
-    if not dest.is_relative_to(cache_dir.resolve()):
-        raise ValueError(f"Source cache path escapes cache dir: {relpath}")
-
-    if dest.is_file():
-        if expected_sha256:
-            actual = _sha256_file(dest)
-            if actual.lower() == expected_sha256.lower():
-                return dest
-            if skip_downloads:
-                raise RuntimeError(f"Cached source SHA-256 mismatch for {dest}: {actual} != {expected_sha256}")
-            dest.unlink()
-        else:
-            return dest
-
-    if skip_downloads:
-        raise FileNotFoundError(f"Missing cached source tarball (--skip-downloads): {dest}")
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _inject_tls_store()
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    tmp.unlink(missing_ok=True)
-    print(f"Downloading corresponding source {relpath} from {url} ...", flush=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "lbt-mcp-corresponding-source/1.0"})
-    digest = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=600) as resp, tmp.open("wb") as out:
-        while chunk := resp.read(1024 * 1024):
-            out.write(chunk)
-            digest.update(chunk)
-    actual = digest.hexdigest()
-    if expected_sha256 and actual.lower() != expected_sha256.lower():
-        tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"SHA-256 mismatch for {relpath}: expected {expected_sha256}, got {actual}")
-    tmp.replace(dest)
-    return dest
 
 
 def _is_excluded(rel_posix: str) -> bool:
@@ -239,7 +179,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    version = args.version or _read_project_version()
+    version = args.version or read_project_version()
     cache_dir = args.cache_dir.expanduser().resolve()
     output_dir = args.output_dir.expanduser().resolve()
     manifest_path = args.manifest.expanduser().resolve()
@@ -265,14 +205,14 @@ def main(argv: list[str] | None = None) -> int:
         relpath = src_meta.get("relpath") or f"sources/{entry['archive_name']}"
         url = src_meta.get("url") or entry["source_url"]
         expected_sha = entry.get("sha256") or src_meta.get("sha256")
-        tarball = _ensure_source_tarball(
+        tarball = ensure_cached_file(
             cache_dir=cache_dir,
             relpath=relpath,
             url=url,
             expected_sha256=expected_sha,
             skip_downloads=args.skip_downloads,
         )
-        actual_sha = _sha256_file(tarball)
+        actual_sha = sha256_file(tarball)
         if expected_sha and actual_sha.lower() != expected_sha.lower():
             raise RuntimeError(f"Source tarball SHA-256 mismatch for {tarball}: {actual_sha} != {expected_sha}")
         resolved_tarballs.append((entry["archive_name"] or tarball.name, tarball, actual_sha))
@@ -303,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
 
         _compress_tar_to_zst(tmp_tar, out_zst)
 
-    sha = _sha256_file(out_zst)
+    sha = sha256_file(out_zst)
     print(
         json.dumps(
             {

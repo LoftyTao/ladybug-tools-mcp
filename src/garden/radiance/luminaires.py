@@ -25,7 +25,7 @@ from garden.libraries.properties import (
     search_garden_properties_library_objects,
 )
 from garden.paths import to_posix_relative
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 
 
 def _positive(value: float, field_name: str) -> float:

@@ -19,7 +19,7 @@ from honeybee.config import folders as hb_folders
 from honeybee_energy.config import folders as energy_folders
 from honeybee_radiance.config import folders as radiance_folders
 from ladybug.config import folders as lb_folders
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 REQUIRED_RUNTIME_VERSIONS: dict[str, str] = {
     "radiance": "5.4",

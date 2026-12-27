@@ -23,7 +23,7 @@ from garden.run_energy.config import (
     parse_epw_location_metadata,
     parse_weather_filename_metadata,
 )
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 EPW_API_URL = "https://epwapi.greensimhub.com.cn"

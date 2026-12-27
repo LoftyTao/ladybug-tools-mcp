@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from difflib import get_close_matches
 from pathlib import Path
 from typing import Any
@@ -74,7 +75,7 @@ try:
 except ImportError:  # pragma: no cover - honeybee-energy < 1.125
     ExhaustAir = None  # type: ignore[assignment,misc]
 
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 from garden.honeybee_core.geometry import (
     face3d_from_dict,
     validate_face_sub_faces,
@@ -85,7 +86,9 @@ from garden.honeybee_core.geometry import (
     validate_honeybee_shade,
     validate_model_adjacency,
 )
-from garden.honeybee_core.locate import find_object
+from garden.honeybee_core.locate import HoneybeeModelObjectIndex, find_object
+from garden.model_io import validate_object_target_ownership
+
 from garden.honeybee_core.model_additions import (
     add_objects_to_model,
     remove_objects_from_model,
@@ -1203,14 +1206,17 @@ def _daylighting_control_from_input(data: Any) -> DaylightingControl:
         raise ValueError(f"Invalid daylighting_control shorthand input. {exc}") from exc
 
 
-def _apply_make_plenum(room: Room, value: Any) -> None:
+def _parse_make_plenum_options(value: Any) -> dict[str, bool]:
     if value is False:
         raise ValueError(
             "make_plenum=false is not reversible directly; use reset_fields or room loads instead."
         )
     if value is True:
-        room.properties.energy.make_plenum()
-        return
+        return {
+            "conditioned": False,
+            "remove_infiltration": False,
+            "include_floor_area": False,
+        }
     if not isinstance(value, dict):
         raise ValueError("make_plenum must be true or an options dict.")
     allowed = {"conditioned", "remove_infiltration", "include_floor_area"}
@@ -1220,14 +1226,18 @@ def _apply_make_plenum(room: Room, value: Any) -> None:
             f"Unsupported make_plenum option(s): {', '.join(unknown)}. "
             f"Allowed: {', '.join(sorted(allowed))}."
         )
-    room.properties.energy.make_plenum(
-        conditioned=bool(value.get("conditioned", False)),
-        remove_infiltration=bool(value.get("remove_infiltration", False)),
-        include_floor_area=bool(value.get("include_floor_area", False)),
-    )
+    return {
+        "conditioned": bool(value.get("conditioned", False)),
+        "remove_infiltration": bool(value.get("remove_infiltration", False)),
+        "include_floor_area": bool(value.get("include_floor_area", False)),
+    }
 
 
-def _apply_make_ground(room: Room, value: Any, *, garden_root: Path | None = None) -> None:
+def _resolve_make_ground_input(
+    value: Any,
+    *,
+    garden_root: Path | None = None,
+) -> tuple[OpaqueConstruction, bool]:
     include_floor_area = False
     constr_raw = value
     if isinstance(value, dict) and "soil_construction" in value:
@@ -1244,7 +1254,7 @@ def _apply_make_ground(room: Room, value: Any, *, garden_root: Path | None = Non
     constr = _construction_from_dict(constr_raw)
     if not isinstance(constr, OpaqueConstruction):
         raise ValueError("make_ground requires an OpaqueConstruction soil_construction.")
-    room.properties.energy.make_ground(constr, include_floor_area=include_floor_area)
+    return constr, include_floor_area
 
 
 _ROOM_RESETTABLE_FIELDS = {
@@ -1534,39 +1544,72 @@ def _shade_state_from_dict(data: dict[str, Any]) -> RadianceShadeState:
         raise ValueError(f"Invalid Honeybee Radiance shade state input. {exc}") from exc
 
 
+def _pv_properties_from_dict(data: dict[str, Any]) -> PVProperties:
+    try:
+        return PVProperties.from_dict(data)
+    except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
+        raise ValueError(f"Invalid Honeybee Energy PV properties input. {exc}") from exc
+
+
+def _vent_opening_from_dict(data: dict[str, Any]) -> VentilationOpening:
+    try:
+        return VentilationOpening.from_dict(data)
+    except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
+        raise ValueError(f"Invalid Honeybee Energy ventilation opening input. {exc}") from exc
+
+
 def _apply_energy_hot_swaps_to_shade(
     shade: Shade,
     *,
-    construction: dict[str, Any] | None,
-    transmittance_schedule: dict[str, Any] | None,
-    pv_properties: dict[str, Any] | None,
+    construction: Any = None,
+    transmittance_schedule: Any = None,
+    pv_properties: Any = None,
 ) -> None:
     energy = shade.properties.energy
     if construction is not None:
-        energy.construction = _construction_from_dict(construction)
+        resolved = (
+            _construction_from_dict(construction)
+            if isinstance(construction, (dict, str))
+            else construction
+        )
+        energy.construction = _duplicate_hb_obj(resolved)
     if transmittance_schedule is not None:
-        energy.transmittance_schedule = _schedule_from_dict(transmittance_schedule)
+        resolved_sched = (
+            _schedule_from_dict(transmittance_schedule)
+            if isinstance(transmittance_schedule, (dict, str))
+            else transmittance_schedule
+        )
+        energy.transmittance_schedule = _duplicate_hb_obj(resolved_sched)
     if pv_properties is not None:
-        try:
-            energy.pv_properties = PVProperties.from_dict(pv_properties)
-        except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
-            raise ValueError(f"Invalid Honeybee Energy PV properties input. {exc}") from exc
+        resolved_pv = (
+            _pv_properties_from_dict(pv_properties)
+            if isinstance(pv_properties, dict)
+            else pv_properties
+        )
+        energy.pv_properties = _duplicate_hb_obj(resolved_pv)
 
 
 def _apply_energy_hot_swaps_to_subface(
     obj: Aperture | Door,
     *,
-    construction: dict[str, Any] | None,
-    vent_opening: dict[str, Any] | None,
+    construction: Any = None,
+    vent_opening: Any = None,
 ) -> None:
     energy = obj.properties.energy
     if construction is not None:
-        energy.construction = _construction_from_dict(construction)
+        resolved = (
+            _construction_from_dict(construction)
+            if isinstance(construction, (dict, str))
+            else construction
+        )
+        energy.construction = _duplicate_hb_obj(resolved)
     if vent_opening is not None:
-        try:
-            energy.vent_opening = VentilationOpening.from_dict(vent_opening)
-        except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
-            raise ValueError(f"Invalid Honeybee Energy ventilation opening input. {exc}") from exc
+        resolved_vent = (
+            _vent_opening_from_dict(vent_opening)
+            if isinstance(vent_opening, dict)
+            else vent_opening
+        )
+        energy.vent_opening = _duplicate_hb_obj(resolved_vent)
 
 
 def _parse_state_update(states: Any) -> tuple[str, list[dict[str, Any]]]:
@@ -1594,8 +1637,8 @@ def _apply_radiance_state_update(
     radiance: Any,
     *,
     operation: str,
-    states: list[dict[str, Any]],
-    state_loader,
+    states: list[Any],
+    state_loader=None,
 ) -> None:
     if operation == "none":
         return
@@ -1603,7 +1646,10 @@ def _apply_radiance_state_update(
         radiance.remove_states()
         return
 
-    loaded_states = [state_loader(state) for state in states]
+    loaded_states = [
+        state_loader(state) if isinstance(state, dict) and state_loader is not None else _duplicate_hb_obj(state)
+        for state in states
+    ]
     if operation == "replace_all":
         radiance.remove_states()
         radiance.states = loaded_states
@@ -1615,21 +1661,35 @@ def _apply_radiance_state_update(
 def _apply_radiance_hot_swaps(
     obj: Aperture | Door | Shade,
     *,
-    modifier: dict[str, Any] | str | None,
-    modifier_blk: dict[str, Any] | str | None,
-    dynamic_group_identifier: str | None,
-    states: Any,
-    state_loader,
+    modifier: Any = None,
+    modifier_blk: Any = None,
+    dynamic_group_identifier: str | None = None,
+    states: Any = None,
+    state_loader=None,
+    parsed_states: tuple[str, list[Any]] | None = None,
 ) -> None:
     radiance = obj.properties.radiance
     if modifier is not None:
-        radiance.modifier = _modifier_from_input(modifier)
+        resolved_mod = (
+            _modifier_from_input(modifier)
+            if isinstance(modifier, (dict, str))
+            else modifier
+        )
+        radiance.modifier = _duplicate_hb_obj(resolved_mod)
     if modifier_blk is not None:
-        radiance.modifier_blk = _modifier_from_input(modifier_blk)
+        resolved_blk = (
+            _modifier_from_input(modifier_blk)
+            if isinstance(modifier_blk, (dict, str))
+            else modifier_blk
+        )
+        radiance.modifier_blk = _duplicate_hb_obj(resolved_blk)
     if dynamic_group_identifier is not None:
         radiance.dynamic_group_identifier = dynamic_group_identifier
 
-    operation, states = _parse_state_update(states)
+    if parsed_states is not None:
+        operation, state_items = parsed_states
+    else:
+        operation, state_items = _parse_state_update(states)
     if operation in {"replace_all", "add"} and radiance.dynamic_group_identifier is None:
         raise ValueError(
             "Radiance states require a dynamic_group_identifier on the target object."
@@ -1637,7 +1697,7 @@ def _apply_radiance_hot_swaps(
     _apply_radiance_state_update(
         radiance,
         operation=operation,
-        states=states,
+        states=state_items,
         state_loader=state_loader,
     )
 
@@ -1659,19 +1719,10 @@ def edit_honeybee_model(
     postprocess_strategy: str | None = None,
 ) -> dict[str, Any]:
     """Edit one Honeybee Model by model target."""
-    if target is not None and model_target is not None:
-        norm_t = normalize_honeybee_model_target(target)
-        norm_mt = normalize_honeybee_model_target(model_target)
-        if norm_t != norm_mt:
-            raise ValueError("Provide either target or model_target, not conflicting targets.")
-        target = norm_t
-    else:
-        resolved_raw_target = target if target is not None else model_target
-        if resolved_raw_target is None:
-            raise ValueError("edit_honeybee_model requires target or model_target.")
-        target = normalize_honeybee_model_target(resolved_raw_target)
-    if target.get("target_type") != "honeybee_model" or target.get("domain") != "honeybee":
-        raise ValueError("edit_honeybee_model requires a Honeybee model target.")
+    if target is None and model_target is None:
+        raise ValueError("edit_honeybee_model requires target or model_target.")
+    norm_t = normalize_honeybee_model_target(target) if target is not None else None
+    norm_mt = normalize_honeybee_model_target(model_target) if model_target is not None else None
 
     updated_fields: list[str] = []
     if display_name is not None:
@@ -1693,7 +1744,31 @@ def edit_honeybee_model(
     _require_edit(updated_fields, "model")
 
     garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, target)
+    if norm_t is not None and norm_mt is not None:
+        manifest, resolved_t = resolve_model_target(garden_root, norm_t)
+        _, resolved_mt = resolve_model_target(garden_root, norm_mt, manifest=manifest)
+        if resolved_t != resolved_mt:
+            raise ValueError("Provide either target or model_target, not conflicting targets.")
+        model_target = resolved_t
+    else:
+        manifest, model_target = resolve_model_target(
+            garden_root,
+            norm_t if norm_t is not None else norm_mt,
+        )
+    if remove_targets:
+        expected_model_id = str(model_target["model_identifier"])
+        validated_remove_targets: list[dict[str, Any]] = []
+        for idx, raw_rm in enumerate(remove_targets):
+            norm_rm = normalize_honeybee_object_target(raw_rm)
+            validate_object_target_ownership(
+                norm_rm,
+                manifest=manifest,
+                expected_domain="honeybee",
+                expected_model_identifier=expected_model_id,
+                label=f"remove_targets[{idx}]",
+            )
+            validated_remove_targets.append(norm_rm)
+        remove_targets = validated_remove_targets
     model = load_honeybee_model(garden_root, model_target)
 
     if display_name is not None:
@@ -1758,971 +1833,54 @@ def edit_honeybee_model(
     )
 
 
-def edit_honeybee_face(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    display_name: str | None = None,
-    user_data: dict[str, Any] | None = None,
-    geometry: dict[str, Any] | None = None,
-    type: str | dict[str, Any] | None = None,
-    boundary_condition: str | dict[str, Any] | None = None,
-    construction: dict[str, Any] | str | None = None,
-    vent_crack: dict[str, Any] | None = None,
-    modifier: dict[str, Any] | str | None = None,
-    modifier_blk: dict[str, Any] | str | None = None,
-    reset_fields: list[str] | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Edit one Honeybee Face by typed target."""
-    target = normalize_honeybee_object_target(target)
-    if target.get("object_type") != "face":
-        raise ValueError("edit_honeybee_face requires a face target.")
-
-    updated_fields: list[str] = []
-    if display_name is not None:
-        updated_fields.append("display_name")
-    if user_data is not None:
-        updated_fields.append("user_data")
-    if geometry is not None:
-        updated_fields.append("geometry")
-    if type is not None:
-        updated_fields.append("type")
-    if boundary_condition is not None:
-        updated_fields.append("boundary_condition")
-    if construction is not None:
-        updated_fields.append("construction")
-    if vent_crack is not None:
-        updated_fields.append("vent_crack")
-    if modifier is not None:
-        updated_fields.append("modifier")
-    if modifier_blk is not None:
-        updated_fields.append("modifier_blk")
-    validated_resets: list[str] = []
-    if reset_fields is not None:
-        validated_resets = _validate_reset_fields(reset_fields, object_type="face")
-        updated_fields.append("reset_fields")
-    _require_edit(updated_fields, "face")
-
-    garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
-    model = load_honeybee_model(garden_root, model_target)
-
-    if construction is not None:
-        construction = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=construction,
-            field_name="construction",
-            domain="honeybee_energy",
-            object_family="construction",
-        )
-    if modifier is not None:
-        modifier = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier,
-            field_name="modifier",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-    if modifier_blk is not None:
-        modifier_blk = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier_blk,
-            field_name="modifier_blk",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-
-    face = find_object(model, target)
-    if not isinstance(face, Face):
-        raise ValueError("Target does not resolve to a Honeybee Face.")
-
-    if geometry is not None:
-        if target.get("parent", {}).get("room_identifier"):
-            raise ValueError(
-                "Room-hosted Honeybee Face geometry updates are not supported in this edit slice."
-            )
-        if face.sub_faces or face.indoor_shades or face.outdoor_shades:
-            raise ValueError(
-                "Honeybee Face geometry updates are only supported when the Face has no child sub-faces or shades."
-            )
-
-        face_dict = face.to_dict()
-        face3d_from_dict(geometry)
-        face_dict["geometry"] = geometry
-        if display_name is not None:
-            face_dict["display_name"] = display_name
-        if user_data is not None:
-            face_dict["user_data"] = user_data
-        if type is not None:
-            face_dict["face_type"] = _face_type_from_input(type).name
-        if boundary_condition is not None:
-            face_dict["boundary_condition"] = _boundary_condition_from_input(
-                boundary_condition
-            ).to_dict()
-
-        edited_face = Face.from_dict(face_dict)
-        validate_honeybee_face(edited_face)
-        model.remove_faces(face_ids=[face.identifier])
-        model.add_face(edited_face)
-    else:
-        if display_name is not None:
-            face.display_name = display_name
-        if user_data is not None:
-            face.user_data = user_data
-        if type is not None:
-            face.type = _face_type_from_input(type)
-        if boundary_condition is not None:
-            face.boundary_condition = _boundary_condition_from_input(boundary_condition)
-        validate_honeybee_face(face)
-        edited_face = face
-
-    if validated_resets:
-        _apply_object_reset_fields(edited_face, validated_resets)
-    if construction is not None:
-        construction = _validate_face_construction(
-            edited_face,
-            _construction_from_dict(construction),
-        )
-        edited_face.properties.energy.construction = construction
-    if vent_crack is not None:
-        edited_face.properties.energy.vent_crack = _vent_crack_from_dict(vent_crack)
-    if modifier is not None:
-        edited_face.properties.radiance.modifier = _modifier_from_input(modifier)
-    if modifier_blk is not None:
-        edited_face.properties.radiance.modifier_blk = _modifier_from_input(modifier_blk)
-    model, postprocess = apply_honeybee_postprocess(
-        model=model,
-        garden_id=manifest.garden_id,
-        model_identifier=str(model_target["model_identifier"]),
-        operation="edit_honeybee_face",
-        target=target,
-        object_type="face",
-        updated_fields=updated_fields,
-        strategy=postprocess_strategy,
-    )
-
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root=garden_root,
-        manifest=manifest,
-        model_target=model_target,
-        model=model,
-    )
-    return _edit_response(
-        manifest=manifest,
-        updated_model_target=updated_model_target,
-        persisted_path=persisted_path,
-        operation="edit_honeybee_face",
-        target=target,
-        object_dict=edited_face.to_dict(),
-        updated_fields=updated_fields,
-        postprocess=postprocess,
-    )
-
-
-def edit_honeybee_room(
-    *,
-    garden_root: str,
-    target: dict[str, Any] | str,
-    model_target: dict[str, Any] | None = None,
-    display_name: str | None = None,
-    user_data: dict[str, Any] | None = None,
-    multiplier: int | None = None,
-    zone: str | None = None,
-    story: str | None = None,
-    exclude_floor_area: bool | None = None,
-    program_type: dict[str, Any] | str | None = None,
-    construction_set: dict[str, Any] | str | None = None,
-    hvac: dict[str, Any] | str | None = None,
-    people: dict[str, Any] | None = None,
-    lighting: dict[str, Any] | None = None,
-    electric_equipment: dict[str, Any] | None = None,
-    gas_equipment: dict[str, Any] | None = None,
-    service_hot_water: dict[str, Any] | None = None,
-    infiltration: dict[str, Any] | None = None,
-    ventilation: dict[str, Any] | None = None,
-    exhaust: dict[str, Any] | None = None,
-    zone_ventilation_fans: Any = None,
-    process_loads: Any = None,
-    internal_masses: Any = None,
-    shw: dict[str, Any] | None = None,
-    window_vent_control: dict[str, Any] | None = None,
-    daylighting_control: dict[str, Any] | None = None,
-    make_plenum: bool | dict[str, Any] | None = None,
-    make_ground: dict[str, Any] | str | None = None,
-    reset_fields: list[str] | None = None,
-    setpoint: dict[str, Any] | None = None,
-    modifier_set: dict[str, Any] | str | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Edit one Honeybee Room by typed target."""
-    target_input = target
-
-    field_candidates = {
-        "display_name": display_name,
-        "user_data": user_data,
-        "multiplier": multiplier,
-        "zone": zone,
-        "story": story,
-        "exclude_floor_area": exclude_floor_area,
-        "program_type": program_type,
-        "construction_set": construction_set,
-        "hvac": hvac,
-        "people": people,
-        "lighting": lighting,
-        "electric_equipment": electric_equipment,
-        "gas_equipment": gas_equipment,
-        "service_hot_water": service_hot_water,
-        "infiltration": infiltration,
-        "ventilation": ventilation,
-        "exhaust": exhaust,
-        "zone_ventilation_fans": zone_ventilation_fans,
-        "process_loads": process_loads,
-        "internal_masses": internal_masses,
-        "shw": shw,
-        "window_vent_control": window_vent_control,
-        "daylighting_control": daylighting_control,
-        "make_plenum": make_plenum,
-        "make_ground": make_ground,
-        "reset_fields": reset_fields,
-        "setpoint": setpoint,
-        "modifier_set": modifier_set,
-    }
-    updated_fields = [k for k, v in field_candidates.items() if v is not None]
-    _require_edit(updated_fields, "room")
-
-    validated_resets: list[str] = []
-    if reset_fields is not None:
-        validated_resets = _validate_reset_fields(reset_fields, object_type="room")
-
-    garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
-    model = load_honeybee_model(garden_root, model_target)
-
-    if isinstance(target_input, str):
-        room_identifier = target_input
-        if not any(room.identifier == room_identifier for room in model.rooms):
-            raise ValueError(f"Honeybee Room not found: {room_identifier}")
-        target = make_honeybee_object_target(
-            garden_id=manifest.garden_id,
-            model_identifier=str(model_target["model_identifier"]),
-            object_type="room",
-            object_identifier=room_identifier,
-        )
-    else:
-        target = normalize_honeybee_object_target(target_input)
-        if target.get("object_type") != "room":
-            raise ValueError("edit_honeybee_room requires a room target.")
-
-    room = find_object(model, target)
-    if not isinstance(room, Room):
-        raise ValueError("Target does not resolve to a Honeybee Room.")
-
-    if validated_resets:
-        _apply_room_reset_fields(room, validated_resets)
-
-    if display_name is not None:
-        room.display_name = display_name
-    if user_data is not None:
-        room.user_data = user_data
-    if multiplier is not None:
-        if multiplier < 1:
-            raise ValueError("multiplier must be greater than or equal to 1.")
-        room.multiplier = multiplier
-    if zone is not None:
-        room.zone = zone
-    if story is not None:
-        room.story = story
-    if exclude_floor_area is not None:
-        room.exclude_floor_area = exclude_floor_area
-    if program_type is not None:
-        program_type = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=program_type,
-            field_name="program_type",
-            domain="honeybee_energy",
-            object_family="program_type",
-        )
-        room.properties.energy.program_type = _program_type_from_input(
-            program_type,
-            garden_root=garden_root,
-        )
-    if construction_set is not None:
-        construction_set = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=construction_set,
-            field_name="construction_set",
-            domain="honeybee_energy",
-            object_family="construction_set",
-        )
-        room.properties.energy.construction_set = _construction_set_from_input(
-            construction_set,
-            garden_root=garden_root,
-        )
-    if hvac is not None:
-        hvac = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=hvac,
-            field_name="hvac",
-            domain="honeybee_energy",
-            object_family="hvac",
-        )
-        room.properties.energy.hvac = _hvac_from_dict(
-            hvac,
-            garden_root=garden_root,
-        )
-    for load_field, load_cls in (
-        ("people", People),
-        ("lighting", Lighting),
-        ("electric_equipment", ElectricEquipment),
-        ("gas_equipment", GasEquipment),
-        ("service_hot_water", ServiceHotWater),
-        ("infiltration", Infiltration),
-    ):
-        load_val = field_candidates[load_field]
-        if load_val is not None:
-            setattr(
-                room.properties.energy,
-                load_field,
-                _room_load_from_input(
-                    load_val,
-                    load_cls,
-                    field_name=load_field,
-                    garden_root=garden_root,
-                ),
-            )
-    if ventilation is not None:
-        ventilation = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=ventilation,
-            field_name="ventilation",
-            domain="honeybee_energy",
-            object_family="load",
-        )
-        room.properties.energy.ventilation = _ventilation_from_dict(ventilation)
-    if exhaust is not None:
-        room.properties.energy.exhaust = _exhaust_from_input(
-            exhaust,
-            garden_root=garden_root,
-        )
-    if zone_ventilation_fans is not None:
-        operation, fan_inputs = _parse_zone_ventilation_fan_update(
-            zone_ventilation_fans
-        )
-        fans = []
-        if operation != "clear":
-            for fan_input in fan_inputs:
-                fan_input = _library_object_dict_from_target(
-                    garden_root=garden_root,
-                    data=fan_input,
-                    field_name="zone_ventilation_fans",
-                    domain="honeybee_energy",
-                    object_family="zone_ventilation_fan",
-                )
-                fans.append(_zone_ventilation_fan_from_dict(fan_input))
-        _apply_room_fans_batch(room.properties.energy, operation, fans)
-    if process_loads is not None:
-        operation, proc_inputs = _parse_process_loads_update(process_loads)
-        procs = (
-            [_process_from_input(p, garden_root=garden_root) for p in proc_inputs]
-            if operation != "clear"
-            else []
-        )
-        _apply_room_process_loads_batch(room.properties.energy, operation, procs)
-    if internal_masses is not None:
-        operation, mass_inputs = _parse_internal_masses_update(internal_masses)
-        masses = (
-            [_internal_mass_from_input(m, garden_root=garden_root) for m in mass_inputs]
-            if operation != "clear"
-            else []
-        )
-        _apply_room_internal_masses_batch(room.properties.energy, operation, masses)
-    if shw is not None:
-        room.properties.energy.shw = _shw_from_input(shw, garden_root=garden_root)
-    if window_vent_control is not None:
-        room.properties.energy.window_vent_control = _window_vent_control_from_input(
-            window_vent_control,
-            garden_root=garden_root,
-        )
-    if daylighting_control is not None:
-        room.properties.energy.daylighting_control = _daylighting_control_from_input(
-            daylighting_control
-        )
-    if setpoint is not None:
-        setpoint = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=setpoint,
-            field_name="setpoint",
-            domain="honeybee_energy",
-            object_family="load",
-        )
-        room.properties.energy.setpoint = _setpoint_from_dict(setpoint)
-    if modifier_set is not None:
-        modifier_set = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier_set,
-            field_name="modifier_set",
-            domain="honeybee_radiance",
-            object_family="modifier_set",
-        )
-        room.properties.radiance.modifier_set = _modifier_set_from_dict(modifier_set)
-    if make_plenum is not None:
-        _apply_make_plenum(room, make_plenum)
-    if make_ground is not None:
-        _apply_make_ground(room, make_ground, garden_root=garden_root)
-
-    validate_honeybee_room(room)
-    model, postprocess = apply_honeybee_postprocess(
-        model=model,
-        garden_id=manifest.garden_id,
-        model_identifier=str(model_target["model_identifier"]),
-        operation="edit_honeybee_room",
-        target=target,
-        object_type="room",
-        updated_fields=updated_fields,
-        strategy=postprocess_strategy,
-    )
-
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root=garden_root,
-        manifest=manifest,
-        model_target=model_target,
-        model=model,
-    )
-    return _edit_response(
-        manifest=manifest,
-        updated_model_target=updated_model_target,
-        persisted_path=persisted_path,
-        operation="edit_honeybee_room",
-        target=target,
-        object_dict=room.to_dict(),
-        updated_fields=updated_fields,
-        postprocess=postprocess,
-    )
-
-
-def edit_honeybee_shade(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    display_name: str | None = None,
-    user_data: dict[str, Any] | None = None,
-    geometry: dict[str, Any] | None = None,
-    is_detached: bool | None = None,
-    construction: dict[str, Any] | None = None,
-    transmittance_schedule: dict[str, Any] | None = None,
-    pv_properties: dict[str, Any] | None = None,
-    modifier: dict[str, Any] | str | None = None,
-    modifier_blk: dict[str, Any] | str | None = None,
-    dynamic_group_identifier: str | None = None,
-    states: Any = None,
-    reset_fields: list[str] | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Edit one Honeybee Shade by typed target."""
-    target = normalize_honeybee_object_target(target)
-    if target.get("object_type") != "shade":
-        raise ValueError("edit_honeybee_shade requires a shade target.")
-
-    updated_fields: list[str] = []
-    if display_name is not None:
-        updated_fields.append("display_name")
-    if user_data is not None:
-        updated_fields.append("user_data")
-    if geometry is not None:
-        updated_fields.append("geometry")
-    if is_detached is not None:
-        updated_fields.append("is_detached")
-    if construction is not None:
-        updated_fields.append("construction")
-    if transmittance_schedule is not None:
-        updated_fields.append("transmittance_schedule")
-    if pv_properties is not None:
-        updated_fields.append("pv_properties")
-    if modifier is not None:
-        updated_fields.append("modifier")
-    if modifier_blk is not None:
-        updated_fields.append("modifier_blk")
-    if dynamic_group_identifier is not None:
-        updated_fields.append("dynamic_group_identifier")
-    if states is not None:
-        updated_fields.append("states")
-    validated_resets: list[str] = []
-    if reset_fields is not None:
-        validated_resets = _validate_reset_fields(reset_fields, object_type="shade")
-        updated_fields.append("reset_fields")
-    _require_edit(updated_fields, "shade")
-
-    garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
-    model = load_honeybee_model(garden_root, model_target)
-
-    if construction is not None:
-        construction = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=construction,
-            field_name="construction",
-            domain="honeybee_energy",
-            object_family="construction",
-        )
-    if transmittance_schedule is not None:
-        transmittance_schedule = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=transmittance_schedule,
-            field_name="transmittance_schedule",
-            domain="honeybee_energy",
-            object_family="schedule",
-        )
-    if pv_properties is not None:
-        pv_properties = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=pv_properties,
-            field_name="pv_properties",
-            domain="honeybee_energy",
-            object_family="pv_properties",
-        )
-    if modifier is not None:
-        modifier = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier,
-            field_name="modifier",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-    if modifier_blk is not None:
-        modifier_blk = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier_blk,
-            field_name="modifier_blk",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-
-    shade = find_object(model, target)
-    if not isinstance(shade, Shade):
-        raise ValueError("Target does not resolve to a Honeybee Shade.")
-    if is_detached and shade.parent is not None:
-        raise ValueError("Hosted Honeybee Shades cannot be set to detached directly.")
-
-    if geometry is None:
-        if display_name is not None:
-            shade.display_name = display_name
-        if user_data is not None:
-            shade.user_data = user_data
-        if is_detached is not None:
-            shade.is_detached = is_detached
-        validate_honeybee_shade(shade)
-        edited_shade = shade
-    else:
-        edited_shade = _edited_shade_from_geometry(
-            shade,
-            geometry=geometry,
-            display_name=display_name,
-            user_data=user_data,
-            is_detached=is_detached,
-        )
-        if shade.parent is None:
-            model.remove_shades(shade_ids=[shade.identifier])
-            model.add_shade(edited_shade)
-        else:
-            _replace_hosted_shade(shade.parent, shade, edited_shade)
-
-    if validated_resets:
-        _apply_object_reset_fields(edited_shade, validated_resets)
-    _apply_energy_hot_swaps_to_shade(
-        edited_shade,
-        construction=construction,
-        transmittance_schedule=transmittance_schedule,
-        pv_properties=pv_properties,
-    )
-    _apply_radiance_hot_swaps(
-        edited_shade,
-        modifier=modifier,
-        modifier_blk=modifier_blk,
-        dynamic_group_identifier=dynamic_group_identifier,
-        states=states,
-        state_loader=_shade_state_from_dict,
-    )
-    model, postprocess = apply_honeybee_postprocess(
-        model=model,
-        garden_id=manifest.garden_id,
-        model_identifier=str(model_target["model_identifier"]),
-        operation="edit_honeybee_shade",
-        target=target,
-        object_type="shade",
-        updated_fields=updated_fields,
-        strategy=postprocess_strategy,
-    )
-
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root=garden_root,
-        manifest=manifest,
-        model_target=model_target,
-        model=model,
-    )
-    return _edit_response(
-        manifest=manifest,
-        updated_model_target=updated_model_target,
-        persisted_path=persisted_path,
-        operation="edit_honeybee_shade",
-        target=target,
-        object_dict=edited_shade.to_dict(),
-        updated_fields=updated_fields,
-        postprocess=postprocess,
-    )
-
-
-def edit_honeybee_aperture(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    display_name: str | None = None,
-    user_data: dict[str, Any] | None = None,
-    geometry: dict[str, Any] | None = None,
-    is_operable: bool | None = None,
-    construction: dict[str, Any] | None = None,
-    vent_opening: dict[str, Any] | None = None,
-    modifier: dict[str, Any] | str | None = None,
-    modifier_blk: dict[str, Any] | str | None = None,
-    dynamic_group_identifier: str | None = None,
-    states: Any = None,
-    reset_fields: list[str] | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Edit one Honeybee Aperture by typed target."""
-    target = normalize_honeybee_object_target(target)
-    if target.get("object_type") != "aperture":
-        raise ValueError("edit_honeybee_aperture requires an aperture target.")
-
-    updated_fields: list[str] = []
-    if display_name is not None:
-        updated_fields.append("display_name")
-    if user_data is not None:
-        updated_fields.append("user_data")
-    if geometry is not None:
-        updated_fields.append("geometry")
-    if is_operable is not None:
-        updated_fields.append("is_operable")
-    if construction is not None:
-        updated_fields.append("construction")
-    if vent_opening is not None:
-        updated_fields.append("vent_opening")
-    if modifier is not None:
-        updated_fields.append("modifier")
-    if modifier_blk is not None:
-        updated_fields.append("modifier_blk")
-    if dynamic_group_identifier is not None:
-        updated_fields.append("dynamic_group_identifier")
-    if states is not None:
-        updated_fields.append("states")
-    validated_resets: list[str] = []
-    if reset_fields is not None:
-        validated_resets = _validate_reset_fields(reset_fields, object_type="aperture")
-        updated_fields.append("reset_fields")
-    _require_edit(updated_fields, "aperture")
-
-    garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
-    model = load_honeybee_model(garden_root, model_target)
-
-    if construction is not None:
-        construction = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=construction,
-            field_name="construction",
-            domain="honeybee_energy",
-            object_family="construction",
-        )
-    if modifier is not None:
-        modifier = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier,
-            field_name="modifier",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-    if modifier_blk is not None:
-        modifier_blk = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier_blk,
-            field_name="modifier_blk",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-
-    aperture = find_object(model, target)
-    if not isinstance(aperture, Aperture):
-        raise ValueError("Target does not resolve to a Honeybee Aperture.")
-
-    _ensure_supported_surface_edit(
-        obj=aperture,
-        geometry_changed=geometry is not None,
-        state_changed=(
-            is_operable is not None and is_operable != aperture.is_operable
-        ),
-        state_label="is_operable",
-    )
-
-    if geometry is None:
-        if display_name is not None:
-            aperture.display_name = display_name
-        if user_data is not None:
-            aperture.user_data = user_data
-        if is_operable is not None:
-            aperture.is_operable = is_operable
-        validate_honeybee_aperture(aperture)
-        edited_aperture = aperture
-    else:
-        edited_aperture = _edited_subface_from_geometry(
-            aperture,
-            geometry=geometry,
-            display_name=display_name,
-            user_data=user_data,
-            state_field="is_operable",
-            state_value=is_operable,
-        )
-        if aperture.parent is None:
-            model.remove_apertures(aperture_ids=[aperture.identifier])
-            model.add_aperture(edited_aperture)
-        else:
-            host = aperture.parent
-            if not isinstance(host, Face):
-                raise ValueError("Hosted aperture parent must be a Honeybee Face.")
-            _replace_hosted_subface(
-                host,
-                aperture,
-                edited_aperture,
-                list_name="_apertures",
-                add_method_name="add_aperture",
-            )
-            validate_face_sub_faces(host)
-
-    if validated_resets:
-        _apply_object_reset_fields(edited_aperture, validated_resets)
-    _apply_energy_hot_swaps_to_subface(
-        edited_aperture,
-        construction=construction,
-        vent_opening=vent_opening,
-    )
-    _apply_radiance_hot_swaps(
-        edited_aperture,
-        modifier=modifier,
-        modifier_blk=modifier_blk,
-        dynamic_group_identifier=dynamic_group_identifier,
-        states=states,
-        state_loader=_subface_state_from_dict,
-    )
-    model, postprocess = apply_honeybee_postprocess(
-        model=model,
-        garden_id=manifest.garden_id,
-        model_identifier=str(model_target["model_identifier"]),
-        operation="edit_honeybee_aperture",
-        target=target,
-        object_type="aperture",
-        updated_fields=updated_fields,
-        strategy=postprocess_strategy,
-    )
-
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root=garden_root,
-        manifest=manifest,
-        model_target=model_target,
-        model=model,
-    )
-    return _edit_response(
-        manifest=manifest,
-        updated_model_target=updated_model_target,
-        persisted_path=persisted_path,
-        operation="edit_honeybee_aperture",
-        target=target,
-        object_dict=edited_aperture.to_dict(),
-        updated_fields=updated_fields,
-        postprocess=postprocess,
-    )
-
-
-def edit_honeybee_door(
-    *,
-    garden_root: str,
-    target: dict[str, Any],
-    model_target: dict[str, Any] | None = None,
-    display_name: str | None = None,
-    user_data: dict[str, Any] | None = None,
-    geometry: dict[str, Any] | None = None,
-    is_glass: bool | None = None,
-    construction: dict[str, Any] | None = None,
-    vent_opening: dict[str, Any] | None = None,
-    modifier: dict[str, Any] | str | None = None,
-    modifier_blk: dict[str, Any] | str | None = None,
-    dynamic_group_identifier: str | None = None,
-    states: Any = None,
-    reset_fields: list[str] | None = None,
-    postprocess_strategy: str | None = None,
-) -> dict[str, Any]:
-    """Edit one Honeybee Door by typed target."""
-    target = normalize_honeybee_object_target(target)
-    if target.get("object_type") != "door":
-        raise ValueError("edit_honeybee_door requires a door target.")
-
-    updated_fields: list[str] = []
-    if display_name is not None:
-        updated_fields.append("display_name")
-    if user_data is not None:
-        updated_fields.append("user_data")
-    if geometry is not None:
-        updated_fields.append("geometry")
-    if is_glass is not None:
-        updated_fields.append("is_glass")
-    if construction is not None:
-        updated_fields.append("construction")
-    if vent_opening is not None:
-        updated_fields.append("vent_opening")
-    if modifier is not None:
-        updated_fields.append("modifier")
-    if modifier_blk is not None:
-        updated_fields.append("modifier_blk")
-    if dynamic_group_identifier is not None:
-        updated_fields.append("dynamic_group_identifier")
-    if states is not None:
-        updated_fields.append("states")
-    validated_resets: list[str] = []
-    if reset_fields is not None:
-        validated_resets = _validate_reset_fields(reset_fields, object_type="door")
-        updated_fields.append("reset_fields")
-    _require_edit(updated_fields, "door")
-
-    garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
-    model = load_honeybee_model(garden_root, model_target)
-
-    if construction is not None:
-        construction = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=construction,
-            field_name="construction",
-            domain="honeybee_energy",
-            object_family="construction",
-        )
-    if modifier is not None:
-        modifier = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier,
-            field_name="modifier",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-    if modifier_blk is not None:
-        modifier_blk = _library_object_dict_from_target(
-            garden_root=garden_root,
-            data=modifier_blk,
-            field_name="modifier_blk",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-
-    door = find_object(model, target)
-    if not isinstance(door, Door):
-        raise ValueError("Target does not resolve to a Honeybee Door.")
-
-    _ensure_supported_surface_edit(
-        obj=door,
-        geometry_changed=geometry is not None,
-        state_changed=is_glass is not None and is_glass != door.is_glass,
-        state_label="is_glass",
-        allow_geometry_update=True,
-    )
-
-    if geometry is None:
-        if display_name is not None:
-            door.display_name = display_name
-        if user_data is not None:
-            door.user_data = user_data
-        if is_glass is not None:
-            door.is_glass = is_glass
-        validate_honeybee_door(door)
-        edited_door = door
-    elif isinstance(door.boundary_condition, Surface):
-        edited_door = _edit_surface_door_pair_geometry(
-            model,
-            door,
-            geometry=geometry,
-            display_name=display_name,
-            user_data=user_data,
-            is_glass=is_glass,
-        )
-    else:
-        edited_door = _edited_subface_from_geometry(
-            door,
-            geometry=geometry,
-            display_name=display_name,
-            user_data=user_data,
-            state_field="is_glass",
-            state_value=is_glass,
-        )
-        if door.parent is None:
-            model.remove_doors(door_ids=[door.identifier])
-            model.add_door(edited_door)
-        else:
-            host = door.parent
-            if not isinstance(host, Face):
-                raise ValueError("Hosted door parent must be a Honeybee Face.")
-            _replace_hosted_subface(
-                host,
-                door,
-                edited_door,
-                list_name="_doors",
-                add_method_name="add_door",
-            )
-            validate_face_sub_faces(host)
-
-    if validated_resets:
-        _apply_object_reset_fields(edited_door, validated_resets)
-    _apply_energy_hot_swaps_to_subface(
-        edited_door,
-        construction=construction,
-        vent_opening=vent_opening,
-    )
-    _apply_radiance_hot_swaps(
-        edited_door,
-        modifier=modifier,
-        modifier_blk=modifier_blk,
-        dynamic_group_identifier=dynamic_group_identifier,
-        states=states,
-        state_loader=_subface_state_from_dict,
-    )
-    model, postprocess = apply_honeybee_postprocess(
-        model=model,
-        garden_id=manifest.garden_id,
-        model_identifier=str(model_target["model_identifier"]),
-        operation="edit_honeybee_door",
-        target=target,
-        object_type="door",
-        updated_fields=updated_fields,
-        strategy=postprocess_strategy,
-    )
-
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root=garden_root,
-        manifest=manifest,
-        model_target=model_target,
-        model=model,
-    )
-    return _edit_response(
-        manifest=manifest,
-        updated_model_target=updated_model_target,
-        persisted_path=persisted_path,
-        operation="edit_honeybee_door",
-        target=target,
-        object_dict=edited_door.to_dict(),
-        updated_fields=updated_fields,
-        postprocess=postprocess,
-    )
-
-
-
+ROOM_ENERGY_FIELDS: tuple[str, ...] = (
+    "program_type",
+    "construction_set",
+    "hvac",
+    "people",
+    "lighting",
+    "electric_equipment",
+    "gas_equipment",
+    "service_hot_water",
+    "infiltration",
+    "ventilation",
+    "exhaust",
+    "setpoint",
+    "zone_ventilation_fans",
+    "process_loads",
+    "internal_masses",
+    "shw",
+    "window_vent_control",
+    "daylighting_control",
+    "make_plenum",
+    "make_ground",
+    "reset_fields",
+)
+_SINGLE_LOAD_CLASSES = {
+    "people": People,
+    "lighting": Lighting,
+    "electric_equipment": ElectricEquipment,
+    "gas_equipment": GasEquipment,
+    "service_hot_water": ServiceHotWater,
+    "infiltration": Infiltration,
+}
+_ROOM_ENERGY_SINGLE_FIELDS: tuple[str, ...] = (
+    "program_type",
+    "construction_set",
+    "hvac",
+    "people",
+    "lighting",
+    "electric_equipment",
+    "gas_equipment",
+    "service_hot_water",
+    "infiltration",
+    "ventilation",
+    "exhaust",
+    "shw",
+    "window_vent_control",
+    "daylighting_control",
+    "setpoint",
+)
 _ROOM_EDIT_FIELDS = {
     "display_name",
     "user_data",
@@ -2812,29 +1970,6 @@ _ALLOWED_EDIT_FIELDS_BY_TYPE = {
     "door": _DOOR_EDIT_FIELDS,
     "shade": _SHADE_EDIT_FIELDS,
 }
-_ENERGY_PROPERTIES_KEYS = (
-    "program_type",
-    "construction_set",
-    "hvac",
-    "people",
-    "lighting",
-    "electric_equipment",
-    "gas_equipment",
-    "service_hot_water",
-    "infiltration",
-    "ventilation",
-    "exhaust",
-    "setpoint",
-    "zone_ventilation_fans",
-    "process_loads",
-    "internal_masses",
-    "shw",
-    "window_vent_control",
-    "daylighting_control",
-    "make_plenum",
-    "make_ground",
-    "reset_fields",
-)
 _MAX_BATCH_IDENTIFIER_SAMPLE = 5
 
 
@@ -2860,11 +1995,11 @@ def _merge_energy_properties(
         raise ValueError(
             "energy_properties must be a non-empty dictionary of Room Energy fields."
         )
-    unknown = sorted(set(energy_properties) - set(_ENERGY_PROPERTIES_KEYS))
+    unknown = sorted(set(energy_properties) - set(ROOM_ENERGY_FIELDS))
     if unknown:
         raise ValueError(
             "energy_properties contains unsupported field(s): "
-            f"{', '.join(unknown)}. Supported fields: {', '.join(_ENERGY_PROPERTIES_KEYS)}."
+            f"{', '.join(unknown)}. Supported fields: {', '.join(ROOM_ENERGY_FIELDS)}."
         )
     for key, value in energy_properties.items():
         if value is None:
@@ -2887,12 +2022,1368 @@ def _validate_fields_for_object_type(
             f"Unsupported Honeybee object_type for editing: {object_type!r}. "
             "Supported types: room, face, aperture, door, shade."
         )
-    unsupported = sorted(set(provided_fields) - allowed)
+    normalized_fields = {
+        "face_type" if field == "type" else field for field in provided_fields
+    }
+    unsupported = sorted(normalized_fields - allowed)
     if unsupported:
         raise ValueError(
             f"Field(s) {', '.join(unsupported)} are not supported when editing a "
             f"Honeybee {object_type}."
         )
+
+
+@dataclass
+class HoneybeeEditResult:
+    """Structured outcome of a unified single or batch Honeybee edit commit."""
+
+    manifest: Any
+    resolved_model_target: dict[str, Any]
+    updated_model_target: dict[str, Any]
+    persisted_path: str
+    base_honeybee_model_changed: bool
+    receipt_status: str
+    requested_count: int
+    normalized_targets: list[dict[str, Any]]
+    edited_types: list[str]
+    edited_identifiers: list[str]
+    changed_identifiers: list[str]
+    object_summaries: list[dict[str, Any]]
+    first_object_dict: dict[str, Any] | None
+    updated_fields: list[str]
+    postprocess: dict[str, Any]
+
+
+def _load_and_validate_edit_targets(
+    *,
+    garden_root_path: Path,
+    target: dict[str, Any] | str | None,
+    targets: list[dict[str, Any]] | None,
+    room_identifiers: list[str] | None,
+    model_target: dict[str, Any] | None,
+    updated_fields: list[str],
+    expected_object_type: str | None = None,
+    target_label_prefix: str = "targets",
+    validate_rooms_before_mutate: bool = False,
+) -> tuple[Any, dict[str, Any], Model, HoneybeeModelObjectIndex, list[dict[str, Any]], int, bool]:
+    """Normalize targets, resolve model ownership, load model once, and pre-check with per-request index."""
+    if target is not None:
+        if isinstance(target, str):
+            if expected_object_type not in {None, "room"}:
+                article = "an" if expected_object_type == "aperture" else "a"
+                raise ValueError(
+                    f"edit_honeybee_{expected_object_type} requires {article} {expected_object_type} target."
+                )
+            if not target.strip():
+                raise ValueError("Honeybee Room target identifier must not be empty.")
+            _validate_fields_for_object_type(updated_fields, "room")
+            manifest, resolved_model_target = resolve_model_target(
+                garden_root_path,
+                model_target,
+            )
+            model = load_honeybee_model(garden_root_path, resolved_model_target)
+            model_index = HoneybeeModelObjectIndex(model)
+            norm = make_honeybee_object_target(
+                garden_id=manifest.garden_id,
+                model_identifier=str(resolved_model_target["model_identifier"]),
+                object_type="room",
+                object_identifier=target,
+            )
+            found = find_object(model, norm, index=model_index)
+            if validate_rooms_before_mutate and isinstance(found, Room):
+                validate_honeybee_room(found)
+            return manifest, resolved_model_target, model, model_index, [norm], 1, False
+
+        norm = normalize_honeybee_object_target(target)
+        obj_type = str(norm.get("object_type"))
+        if expected_object_type is not None and obj_type != expected_object_type:
+            article = "an" if expected_object_type == "aperture" else "a"
+            raise ValueError(
+                f"edit_honeybee_{expected_object_type} requires {article} {expected_object_type} target."
+            )
+        _validate_fields_for_object_type(updated_fields, obj_type)
+        manifest, resolved_model_target = resolve_model_target(
+            garden_root_path,
+            model_target,
+            object_targets=[norm],
+            target_labels=["target"],
+        )
+        model = load_honeybee_model(garden_root_path, resolved_model_target)
+        model_index = HoneybeeModelObjectIndex(model)
+        found = find_object(model, norm, index=model_index)
+        if validate_rooms_before_mutate and isinstance(found, Room):
+            validate_honeybee_room(found)
+        return manifest, resolved_model_target, model, model_index, [norm], 1, False
+
+    if room_identifiers is not None:
+        if not isinstance(room_identifiers, list) or not room_identifiers:
+            raise ValueError("room_identifiers must be a non-empty list of strings.")
+        _validate_fields_for_object_type(updated_fields, "room")
+        for index, identifier in enumerate(room_identifiers):
+            if not isinstance(identifier, str) or not identifier.strip():
+                raise ValueError(f"room_identifiers[{index}] must be a non-empty string.")
+        manifest, resolved_model_target = resolve_model_target(
+            garden_root_path,
+            model_target,
+        )
+        expected_model_id = str(resolved_model_target["model_identifier"])
+        model = load_honeybee_model(garden_root_path, resolved_model_target)
+        model_index = HoneybeeModelObjectIndex(model)
+        normalized_targets: list[dict[str, Any]] = []
+        seen_object_ids: set[int] = set()
+        for identifier in room_identifiers:
+            room_target = make_honeybee_object_target(
+                garden_id=manifest.garden_id,
+                model_identifier=expected_model_id,
+                object_type="room",
+                object_identifier=identifier,
+            )
+            found = find_object(model, room_target, index=model_index)
+            obj_key = id(found)
+            if obj_key in seen_object_ids:
+                continue
+            seen_object_ids.add(obj_key)
+            if validate_rooms_before_mutate and isinstance(found, Room):
+                validate_honeybee_room(found)
+            normalized_targets.append(room_target)
+        return (
+            manifest,
+            resolved_model_target,
+            model,
+            model_index,
+            normalized_targets,
+            len(room_identifiers),
+            True,
+        )
+
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("targets must be a non-empty list of Honeybee object targets.")
+    raw_normalized_targets: list[dict[str, Any]] = []
+    raw_target_labels: list[str] = []
+    for index, raw_target in enumerate(targets):
+        if expected_object_type == "room" and isinstance(raw_target, str):
+            raise ValueError(
+                f"{target_label_prefix}[{index}] must be a Honeybee Room target dict."
+            )
+        try:
+            norm = normalize_honeybee_object_target(raw_target)
+        except (TypeError, ValueError) as exc:
+            label_desc = (
+                "a Honeybee Room target."
+                if expected_object_type == "room"
+                else "a Honeybee object typed target."
+            )
+            raise ValueError(f"{target_label_prefix}[{index}] must be {label_desc}") from exc
+        obj_type = str(norm.get("object_type"))
+        if expected_object_type is not None and obj_type != expected_object_type:
+            raise ValueError(
+                f"{target_label_prefix}[{index}] must identify a Honeybee {expected_object_type.title()}."
+            )
+        _validate_fields_for_object_type(updated_fields, obj_type)
+        raw_normalized_targets.append(norm)
+        raw_target_labels.append(f"{target_label_prefix}[{index}]")
+
+    manifest, resolved_model_target = resolve_model_target(
+        garden_root_path,
+        model_target,
+        object_targets=raw_normalized_targets,
+        target_labels=raw_target_labels,
+    )
+    model = load_honeybee_model(garden_root_path, resolved_model_target)
+    model_index = HoneybeeModelObjectIndex(model)
+    normalized_targets = []
+    seen_object_ids = set()
+    for norm in raw_normalized_targets:
+        found = find_object(model, norm, index=model_index)
+        obj_key = id(found)
+        if obj_key in seen_object_ids:
+            continue
+        seen_object_ids.add(obj_key)
+        if validate_rooms_before_mutate and isinstance(found, Room):
+            validate_honeybee_room(found)
+        normalized_targets.append(norm)
+    return (
+        manifest,
+        resolved_model_target,
+        model,
+        model_index,
+        normalized_targets,
+        len(raw_normalized_targets),
+        True,
+    )
+
+
+def _resolve_edit_inputs(
+    garden_root_path: Path,
+    fields: dict[str, Any],
+    *,
+    object_types: set[str],
+) -> dict[str, Any]:
+    """Pre-resolve all shared library references and SDK objects once per edit request."""
+    resolved: dict[str, Any] = {
+        "display_name": fields.get("display_name"),
+        "user_data": fields.get("user_data"),
+        "geometry": fields.get("geometry"),
+        "multiplier": fields.get("multiplier"),
+        "zone": fields.get("zone"),
+        "story": fields.get("story"),
+        "exclude_floor_area": fields.get("exclude_floor_area"),
+        "is_operable": fields.get("is_operable"),
+        "is_glass": fields.get("is_glass"),
+        "is_detached": fields.get("is_detached"),
+        "dynamic_group_identifier": fields.get("dynamic_group_identifier"),
+        "validated_resets_by_type": {},
+        "room_energy_singles": [],
+    }
+
+    if resolved["multiplier"] is not None and resolved["multiplier"] < 1:
+        raise ValueError("multiplier must be greater than or equal to 1.")
+
+    if resolved["geometry"] is not None:
+        face3d_from_dict(resolved["geometry"])
+
+    reset_fields = fields.get("reset_fields")
+    if reset_fields is not None:
+        resolved["validated_resets_by_type"] = {
+            obj_type: _validate_reset_fields(reset_fields, object_type=obj_type)
+            for obj_type in object_types
+        }
+
+    face_type_val = fields.get("face_type")
+    if face_type_val is None:
+        face_type_val = fields.get("type")
+    if face_type_val is not None:
+        resolved["face_type"] = _face_type_from_input(face_type_val)
+
+    bc_val = fields.get("boundary_condition")
+    if bc_val is not None:
+        resolved["boundary_condition"] = _boundary_condition_from_input(bc_val)
+
+    construction = fields.get("construction")
+    if construction is not None:
+        construction_data = _library_object_dict_from_target(
+            garden_root=garden_root_path,
+            data=construction,
+            field_name="construction",
+            domain="honeybee_energy",
+            object_family="construction",
+        )
+        resolved["construction"] = _construction_from_dict(construction_data)
+
+    vent_crack = fields.get("vent_crack")
+    if vent_crack is not None:
+        resolved["vent_crack"] = _vent_crack_from_dict(vent_crack)
+
+    vent_opening = fields.get("vent_opening")
+    if vent_opening is not None:
+        resolved["vent_opening"] = _vent_opening_from_dict(vent_opening)
+
+    transmittance_schedule = fields.get("transmittance_schedule")
+    if transmittance_schedule is not None:
+        sched_data = _library_object_dict_from_target(
+            garden_root=garden_root_path,
+            data=transmittance_schedule,
+            field_name="transmittance_schedule",
+            domain="honeybee_energy",
+            object_family="schedule",
+        )
+        resolved["transmittance_schedule"] = _schedule_from_dict(sched_data)
+
+    pv_properties = fields.get("pv_properties")
+    if pv_properties is not None:
+        pv_data = _library_object_dict_from_target(
+            garden_root=garden_root_path,
+            data=pv_properties,
+            field_name="pv_properties",
+            domain="honeybee_energy",
+            object_family="pv_properties",
+        )
+        resolved["pv_properties"] = _pv_properties_from_dict(pv_data)
+
+    for mod_field in ("modifier", "modifier_blk"):
+        mod_val = fields.get(mod_field)
+        if mod_val is not None:
+            mod_data = _library_object_dict_from_target(
+                garden_root=garden_root_path,
+                data=mod_val,
+                field_name=mod_field,
+                domain="honeybee_radiance",
+                object_family="modifier",
+            )
+            resolved[mod_field] = _modifier_from_input(mod_data)
+
+    states = fields.get("states")
+    if states is not None:
+        state_op, raw_states = _parse_state_update(states)
+        if state_op == "clear":
+            resolved["subface_states"] = (state_op, [])
+            resolved["shade_states"] = (state_op, [])
+        else:
+            if object_types & {"aperture", "door"}:
+                resolved["subface_states"] = (
+                    state_op,
+                    [_subface_state_from_dict(item) for item in raw_states],
+                )
+            if "shade" in object_types:
+                resolved["shade_states"] = (
+                    state_op,
+                    [_shade_state_from_dict(item) for item in raw_states],
+                )
+
+    room_single_values: dict[str, Any] = {}
+    program_type = fields.get("program_type")
+    if program_type is not None:
+        room_single_values["program_type"] = _program_type_from_input(
+            _library_object_dict_from_target(
+                garden_root=garden_root_path,
+                data=program_type,
+                field_name="program_type",
+                domain="honeybee_energy",
+                object_family="program_type",
+            ),
+            garden_root=garden_root_path,
+        )
+
+    construction_set = fields.get("construction_set")
+    if construction_set is not None:
+        room_single_values["construction_set"] = _construction_set_from_input(
+            _library_object_dict_from_target(
+                garden_root=garden_root_path,
+                data=construction_set,
+                field_name="construction_set",
+                domain="honeybee_energy",
+                object_family="construction_set",
+            ),
+            garden_root=garden_root_path,
+        )
+
+    hvac = fields.get("hvac")
+    if hvac is not None:
+        room_single_values["hvac"] = _hvac_from_dict(
+            _library_object_dict_from_target(
+                garden_root=garden_root_path,
+                data=hvac,
+                field_name="hvac",
+                domain="honeybee_energy",
+                object_family="hvac",
+            ),
+            garden_root=garden_root_path,
+        )
+
+    for load_field, load_cls in _SINGLE_LOAD_CLASSES.items():
+        load_val = fields.get(load_field)
+        if load_val is not None:
+            room_single_values[load_field] = _room_load_from_input(
+                load_val,
+                load_cls,
+                field_name=load_field,
+                garden_root=garden_root_path,
+            )
+
+    ventilation = fields.get("ventilation")
+    if ventilation is not None:
+        room_single_values["ventilation"] = _ventilation_from_dict(
+            _library_object_dict_from_target(
+                garden_root=garden_root_path,
+                data=ventilation,
+                field_name="ventilation",
+                domain="honeybee_energy",
+                object_family="load",
+            )
+        )
+
+    exhaust = fields.get("exhaust")
+    if exhaust is not None:
+        room_single_values["exhaust"] = _exhaust_from_input(
+            exhaust,
+            garden_root=garden_root_path,
+        )
+
+    shw = fields.get("shw")
+    if shw is not None:
+        room_single_values["shw"] = _shw_from_input(shw, garden_root=garden_root_path)
+
+    window_vent_control = fields.get("window_vent_control")
+    if window_vent_control is not None:
+        room_single_values["window_vent_control"] = _window_vent_control_from_input(
+            window_vent_control,
+            garden_root=garden_root_path,
+        )
+
+    daylighting_control = fields.get("daylighting_control")
+    if daylighting_control is not None:
+        room_single_values["daylighting_control"] = _daylighting_control_from_input(
+            daylighting_control
+        )
+
+    setpoint = fields.get("setpoint")
+    if setpoint is not None:
+        room_single_values["setpoint"] = _setpoint_from_dict(
+            _library_object_dict_from_target(
+                garden_root=garden_root_path,
+                data=setpoint,
+                field_name="setpoint",
+                domain="honeybee_energy",
+                object_family="load",
+            )
+        )
+
+    resolved["room_energy_singles"] = [
+        (field_name, room_single_values[field_name], _serialized_hb_obj(room_single_values[field_name]))
+        for field_name in _ROOM_ENERGY_SINGLE_FIELDS
+        if field_name in room_single_values
+    ]
+
+    zone_ventilation_fans = fields.get("zone_ventilation_fans")
+    if zone_ventilation_fans is not None:
+        fan_op, fan_inputs = _parse_zone_ventilation_fan_update(zone_ventilation_fans)
+        fan_objs = []
+        if fan_op != "clear":
+            for fan_input in fan_inputs:
+                fan_dict = _library_object_dict_from_target(
+                    garden_root=garden_root_path,
+                    data=fan_input,
+                    field_name="zone_ventilation_fans",
+                    domain="honeybee_energy",
+                    object_family="zone_ventilation_fan",
+                )
+                fan_objs.append(_zone_ventilation_fan_from_dict(fan_dict))
+        resolved["zone_ventilation_fans"] = (fan_op, fan_objs)
+
+    process_loads = fields.get("process_loads")
+    if process_loads is not None:
+        proc_op, proc_inputs = _parse_process_loads_update(process_loads)
+        proc_objs = (
+            [_process_from_input(item, garden_root=garden_root_path) for item in proc_inputs]
+            if proc_op != "clear"
+            else []
+        )
+        resolved["process_loads"] = (proc_op, proc_objs)
+
+    internal_masses = fields.get("internal_masses")
+    if internal_masses is not None:
+        mass_op, mass_inputs = _parse_internal_masses_update(internal_masses)
+        mass_objs = (
+            [_internal_mass_from_input(item, garden_root=garden_root_path) for item in mass_inputs]
+            if mass_op != "clear"
+            else []
+        )
+        resolved["internal_masses"] = (mass_op, mass_objs)
+
+    modifier_set = fields.get("modifier_set")
+    if modifier_set is not None:
+        resolved["modifier_set"] = _modifier_set_from_dict(
+            _library_object_dict_from_target(
+                garden_root=garden_root_path,
+                data=modifier_set,
+                field_name="modifier_set",
+                domain="honeybee_radiance",
+                object_family="modifier_set",
+            )
+        )
+
+    make_plenum = fields.get("make_plenum")
+    if make_plenum is not None:
+        resolved["make_plenum"] = _parse_make_plenum_options(make_plenum)
+
+    make_ground = fields.get("make_ground")
+    if make_ground is not None:
+        resolved["make_ground"] = _resolve_make_ground_input(
+            make_ground,
+            garden_root=garden_root_path,
+        )
+
+    return resolved
+
+
+def _mutate_room(room: Room, resolved: dict[str, Any]) -> tuple[Room, bool, bool]:
+    changed = False
+    room_resets = resolved["validated_resets_by_type"].get("room")
+    if room_resets:
+        if _apply_room_reset_fields(room, room_resets):
+            changed = True
+
+    if resolved["display_name"] is not None:
+        room.display_name = resolved["display_name"]
+        changed = True
+    if resolved["user_data"] is not None:
+        room.user_data = dict(resolved["user_data"])
+        changed = True
+    if resolved["multiplier"] is not None:
+        room.multiplier = resolved["multiplier"]
+        changed = True
+    if resolved["zone"] is not None:
+        room.zone = resolved["zone"]
+        changed = True
+    if resolved["story"] is not None:
+        room.story = resolved["story"]
+        changed = True
+    if resolved["exclude_floor_area"] is not None:
+        room.exclude_floor_area = resolved["exclude_floor_area"]
+        changed = True
+
+    energy = room.properties.energy
+    for single_field, resolved_val, serialized_val in resolved["room_energy_singles"]:
+        current_private = getattr(energy, f"_{single_field}", None)
+        if _serialized_hb_obj(current_private) != serialized_val:
+            setattr(energy, single_field, _duplicate_hb_obj(resolved_val))
+            changed = True
+
+    resolved_fans = resolved.get("zone_ventilation_fans")
+    if resolved_fans is not None:
+        if _apply_room_fans_batch(energy, resolved_fans[0], resolved_fans[1]):
+            changed = True
+
+    resolved_procs = resolved.get("process_loads")
+    if resolved_procs is not None:
+        if _apply_room_process_loads_batch(energy, resolved_procs[0], resolved_procs[1]):
+            changed = True
+
+    resolved_masses = resolved.get("internal_masses")
+    if resolved_masses is not None:
+        if _apply_room_internal_masses_batch(energy, resolved_masses[0], resolved_masses[1]):
+            changed = True
+
+    resolved_modifier_set = resolved.get("modifier_set")
+    if resolved_modifier_set is not None:
+        room.properties.radiance.modifier_set = _duplicate_hb_obj(resolved_modifier_set)
+        changed = True
+
+    plenum_opts = resolved.get("make_plenum")
+    if plenum_opts is not None:
+        room.properties.energy.make_plenum(**plenum_opts)
+        changed = True
+
+    ground_opts = resolved.get("make_ground")
+    if ground_opts is not None:
+        soil_constr, include_floor_area = ground_opts
+        room.properties.energy.make_ground(
+            _duplicate_hb_obj(soil_constr),
+            include_floor_area=include_floor_area,
+        )
+        changed = True
+
+    validate_honeybee_room(room)
+    return room, changed, False
+
+
+def _mutate_face(
+    model: Model,
+    face: Face,
+    target: dict[str, Any],
+    resolved: dict[str, Any],
+) -> tuple[Face, bool, bool]:
+    geometry = resolved["geometry"]
+    display_name = resolved["display_name"]
+    user_data = resolved["user_data"]
+    resolved_face_type = resolved.get("face_type")
+    resolved_bc = resolved.get("boundary_condition")
+    geometry_mutated = False
+
+    if geometry is not None:
+        if target.get("parent", {}).get("room_identifier") or face.parent is not None:
+            raise ValueError(
+                "Room-hosted Honeybee Face geometry updates are not supported in this edit slice."
+            )
+        if face.sub_faces or face.indoor_shades or face.outdoor_shades:
+            raise ValueError(
+                "Honeybee Face geometry updates are only supported when the Face has no child sub-faces or shades."
+            )
+        face_dict = face.to_dict()
+        face_dict["geometry"] = geometry
+        if display_name is not None:
+            face_dict["display_name"] = display_name
+        if user_data is not None:
+            face_dict["user_data"] = dict(user_data)
+        if resolved_face_type is not None:
+            face_dict["face_type"] = resolved_face_type.name
+        if resolved_bc is not None:
+            face_dict["boundary_condition"] = resolved_bc.to_dict()
+        edited_face = Face.from_dict(face_dict)
+        validate_honeybee_face(edited_face)
+        model.remove_faces(face_ids=[face.identifier])
+        model.add_face(edited_face)
+        geometry_mutated = True
+    else:
+        if display_name is not None:
+            face.display_name = display_name
+        if user_data is not None:
+            face.user_data = dict(user_data)
+        if resolved_face_type is not None:
+            face.type = resolved_face_type
+        if resolved_bc is not None:
+            face.boundary_condition = _duplicate_hb_obj(resolved_bc)
+        validate_honeybee_face(face)
+        edited_face = face
+
+    face_resets = resolved["validated_resets_by_type"].get("face")
+    if face_resets:
+        _apply_object_reset_fields(edited_face, face_resets)
+    if "construction" in resolved:
+        validated_constr = _validate_face_construction(edited_face, resolved["construction"])
+        edited_face.properties.energy.construction = _duplicate_hb_obj(validated_constr)
+    if "vent_crack" in resolved:
+        edited_face.properties.energy.vent_crack = _duplicate_hb_obj(resolved["vent_crack"])
+    if "modifier" in resolved:
+        edited_face.properties.radiance.modifier = _duplicate_hb_obj(resolved["modifier"])
+    if "modifier_blk" in resolved:
+        edited_face.properties.radiance.modifier_blk = _duplicate_hb_obj(resolved["modifier_blk"])
+    return edited_face, True, geometry_mutated
+
+
+def _mutate_aperture(
+    model: Model,
+    aperture: Aperture,
+    resolved: dict[str, Any],
+) -> tuple[Aperture, bool, bool]:
+    geometry = resolved["geometry"]
+    display_name = resolved["display_name"]
+    user_data = resolved["user_data"]
+    is_operable = resolved["is_operable"]
+    geometry_mutated = False
+
+    _ensure_supported_surface_edit(
+        obj=aperture,
+        geometry_changed=geometry is not None,
+        state_changed=is_operable is not None and is_operable != aperture.is_operable,
+        state_label="is_operable",
+    )
+
+    if geometry is None:
+        if display_name is not None:
+            aperture.display_name = display_name
+        if user_data is not None:
+            aperture.user_data = dict(user_data)
+        if is_operable is not None:
+            aperture.is_operable = is_operable
+        validate_honeybee_aperture(aperture)
+        edited_ap = aperture
+    else:
+        edited_ap = _edited_subface_from_geometry(
+            aperture,
+            geometry=geometry,
+            display_name=display_name,
+            user_data=dict(user_data) if user_data is not None else None,
+            state_field="is_operable",
+            state_value=is_operable,
+        )
+        if aperture.parent is None:
+            model.remove_apertures(aperture_ids=[aperture.identifier])
+            model.add_aperture(edited_ap)
+        else:
+            host = aperture.parent
+            if not isinstance(host, Face):
+                raise ValueError("Hosted aperture parent must be a Honeybee Face.")
+            _replace_hosted_subface(
+                host,
+                aperture,
+                edited_ap,
+                list_name="_apertures",
+                add_method_name="add_aperture",
+            )
+            validate_face_sub_faces(host)
+        geometry_mutated = True
+
+    ap_resets = resolved["validated_resets_by_type"].get("aperture")
+    if ap_resets:
+        _apply_object_reset_fields(edited_ap, ap_resets)
+    _apply_energy_hot_swaps_to_subface(
+        edited_ap,
+        construction=resolved.get("construction"),
+        vent_opening=resolved.get("vent_opening"),
+    )
+    _apply_radiance_hot_swaps(
+        edited_ap,
+        modifier=resolved.get("modifier"),
+        modifier_blk=resolved.get("modifier_blk"),
+        dynamic_group_identifier=resolved["dynamic_group_identifier"],
+        parsed_states=resolved.get("subface_states"),
+    )
+    return edited_ap, True, geometry_mutated
+
+
+def _mutate_door(
+    model: Model,
+    door: Door,
+    resolved: dict[str, Any],
+) -> tuple[Door, bool, bool]:
+    geometry = resolved["geometry"]
+    display_name = resolved["display_name"]
+    user_data = resolved["user_data"]
+    is_glass = resolved["is_glass"]
+    geometry_mutated = False
+
+    _ensure_supported_surface_edit(
+        obj=door,
+        geometry_changed=geometry is not None,
+        state_changed=is_glass is not None and is_glass != door.is_glass,
+        state_label="is_glass",
+        allow_geometry_update=True,
+    )
+
+    if geometry is None:
+        if display_name is not None:
+            door.display_name = display_name
+        if user_data is not None:
+            door.user_data = dict(user_data)
+        if is_glass is not None:
+            door.is_glass = is_glass
+        validate_honeybee_door(door)
+        edited_door = door
+    elif isinstance(door.boundary_condition, Surface):
+        edited_door = _edit_surface_door_pair_geometry(
+            model,
+            door,
+            geometry=geometry,
+            display_name=display_name,
+            user_data=dict(user_data) if user_data is not None else None,
+            is_glass=is_glass,
+        )
+        geometry_mutated = True
+    else:
+        edited_door = _edited_subface_from_geometry(
+            door,
+            geometry=geometry,
+            display_name=display_name,
+            user_data=dict(user_data) if user_data is not None else None,
+            state_field="is_glass",
+            state_value=is_glass,
+        )
+        if door.parent is None:
+            model.remove_doors(door_ids=[door.identifier])
+            model.add_door(edited_door)
+        else:
+            host = door.parent
+            if not isinstance(host, Face):
+                raise ValueError("Hosted door parent must be a Honeybee Face.")
+            _replace_hosted_subface(
+                host,
+                door,
+                edited_door,
+                list_name="_doors",
+                add_method_name="add_door",
+            )
+            validate_face_sub_faces(host)
+        geometry_mutated = True
+
+    door_resets = resolved["validated_resets_by_type"].get("door")
+    if door_resets:
+        _apply_object_reset_fields(edited_door, door_resets)
+    _apply_energy_hot_swaps_to_subface(
+        edited_door,
+        construction=resolved.get("construction"),
+        vent_opening=resolved.get("vent_opening"),
+    )
+    _apply_radiance_hot_swaps(
+        edited_door,
+        modifier=resolved.get("modifier"),
+        modifier_blk=resolved.get("modifier_blk"),
+        dynamic_group_identifier=resolved["dynamic_group_identifier"],
+        parsed_states=resolved.get("subface_states"),
+    )
+    return edited_door, True, geometry_mutated
+
+
+def _mutate_shade(
+    model: Model,
+    shade: Shade,
+    resolved: dict[str, Any],
+) -> tuple[Shade, bool, bool]:
+    geometry = resolved["geometry"]
+    display_name = resolved["display_name"]
+    user_data = resolved["user_data"]
+    is_detached = resolved["is_detached"]
+    geometry_mutated = False
+
+    if is_detached and shade.parent is not None:
+        raise ValueError("Hosted Honeybee Shades cannot be set to detached directly.")
+
+    if geometry is None:
+        if display_name is not None:
+            shade.display_name = display_name
+        if user_data is not None:
+            shade.user_data = dict(user_data)
+        if is_detached is not None:
+            shade.is_detached = is_detached
+        validate_honeybee_shade(shade)
+        edited_shade = shade
+    else:
+        edited_shade = _edited_shade_from_geometry(
+            shade,
+            geometry=geometry,
+            display_name=display_name,
+            user_data=dict(user_data) if user_data is not None else None,
+            is_detached=is_detached,
+        )
+        if shade.parent is None:
+            model.remove_shades(shade_ids=[shade.identifier])
+            model.add_shade(edited_shade)
+        else:
+            _replace_hosted_shade(shade.parent, shade, edited_shade)
+        geometry_mutated = True
+
+    shade_resets = resolved["validated_resets_by_type"].get("shade")
+    if shade_resets:
+        _apply_object_reset_fields(edited_shade, shade_resets)
+    _apply_energy_hot_swaps_to_shade(
+        edited_shade,
+        construction=resolved.get("construction"),
+        transmittance_schedule=resolved.get("transmittance_schedule"),
+        pv_properties=resolved.get("pv_properties"),
+    )
+    _apply_radiance_hot_swaps(
+        edited_shade,
+        modifier=resolved.get("modifier"),
+        modifier_blk=resolved.get("modifier_blk"),
+        dynamic_group_identifier=resolved["dynamic_group_identifier"],
+        parsed_states=resolved.get("shade_states"),
+    )
+    return edited_shade, True, geometry_mutated
+
+
+def _mutate_object(
+    model: Model,
+    obj: Any,
+    target: dict[str, Any],
+    resolved: dict[str, Any],
+) -> tuple[Any, bool, bool]:
+    obj_type = str(target["object_type"])
+    obj_id = str(target["object_identifier"])
+    if obj_type == "room":
+        if not isinstance(obj, Room):
+            raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Room.")
+        return _mutate_room(obj, resolved)
+    if obj_type == "face":
+        if not isinstance(obj, Face):
+            raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Face.")
+        return _mutate_face(model, obj, target, resolved)
+    if obj_type == "aperture":
+        if not isinstance(obj, Aperture):
+            raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Aperture.")
+        return _mutate_aperture(model, obj, resolved)
+    if obj_type == "door":
+        if not isinstance(obj, Door):
+            raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Door.")
+        return _mutate_door(model, obj, resolved)
+    if obj_type == "shade":
+        if not isinstance(obj, Shade):
+            raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Shade.")
+        return _mutate_shade(model, obj, resolved)
+    raise ValueError(f"Unsupported Honeybee object_type for editing: {obj_type!r}.")
+
+
+def execute_honeybee_edit(
+    *,
+    garden_root: str,
+    fields: dict[str, Any],
+    target: dict[str, Any] | str | None = None,
+    targets: list[dict[str, Any]] | None = None,
+    room_identifiers: list[str] | None = None,
+    model_target: dict[str, Any] | None = None,
+    operation: str | None = None,
+    expected_object_type: str | None = None,
+    target_label_prefix: str = "targets",
+    postprocess_strategy: str | None = None,
+    allow_no_change: bool = False,
+    validate_rooms_before_mutate: bool = False,
+) -> HoneybeeEditResult:
+    """Unified single/batch Honeybee edit pipeline with per-request indexing and single commit."""
+    active_fields = {key: value for key, value in fields.items() if value is not None}
+    updated_fields = list(active_fields)
+    if not updated_fields:
+        if expected_object_type is not None:
+            _require_edit(updated_fields, expected_object_type)
+        raise ValueError("edit_honeybee_objects requires at least one edit input.")
+
+    garden_root_path = Path(garden_root).expanduser().resolve()
+    (
+        manifest,
+        resolved_model_target,
+        model,
+        model_index,
+        normalized_targets,
+        requested_count,
+        is_batch,
+    ) = _load_and_validate_edit_targets(
+        garden_root_path=garden_root_path,
+        target=target,
+        targets=targets,
+        room_identifiers=room_identifiers,
+        model_target=model_target,
+        updated_fields=updated_fields,
+        expected_object_type=expected_object_type,
+        target_label_prefix=target_label_prefix,
+        validate_rooms_before_mutate=validate_rooms_before_mutate,
+    )
+
+    object_types_set = {str(norm["object_type"]) for norm in normalized_targets}
+    resolved_inputs = _resolve_edit_inputs(
+        garden_root_path,
+        active_fields,
+        object_types=object_types_set,
+    )
+
+    if is_batch:
+        working_model = model.duplicate()
+        working_index = HoneybeeModelObjectIndex(working_model)
+    else:
+        working_model = model
+        working_index = model_index
+
+    edited_types: list[str] = []
+    edited_identifiers: list[str] = []
+    changed_identifiers: list[str] = []
+    object_summaries: list[dict[str, Any]] = []
+    first_object_dict: dict[str, Any] | None = None
+
+    for norm in normalized_targets:
+        obj_type = str(norm["object_type"])
+        obj_id = str(norm["object_identifier"])
+        obj = find_object(working_model, norm, index=working_index)
+        if obj_type not in edited_types:
+            edited_types.append(obj_type)
+        edited_identifiers.append(obj_id)
+
+        edited_obj, changed, geometry_mutated = _mutate_object(
+            working_model,
+            obj,
+            norm,
+            resolved_inputs,
+        )
+        if geometry_mutated:
+            invalidated_types = ("door", "face") if obj_type == "door" else (obj_type,)
+            working_index.invalidate(object_types=invalidated_types)
+        if changed:
+            changed_identifiers.append(obj_id)
+        if not is_batch:
+            first_object_dict = edited_obj.to_dict()
+        elif len(object_summaries) < 20:
+            object_summaries.append(object_summary(norm, edited_obj.to_dict()))
+
+    was_base = manifest.base_honeybee_model == resolved_model_target
+    if (
+        allow_no_change
+        and not changed_identifiers
+        and postprocess_strategy in {None, "none"}
+    ):
+        return HoneybeeEditResult(
+            manifest=manifest,
+            resolved_model_target=resolved_model_target,
+            updated_model_target=resolved_model_target,
+            persisted_path=str(resolved_model_target.get("path", "")),
+            base_honeybee_model_changed=False,
+            receipt_status="no_change",
+            requested_count=requested_count,
+            normalized_targets=normalized_targets,
+            edited_types=edited_types,
+            edited_identifiers=edited_identifiers,
+            changed_identifiers=changed_identifiers,
+            object_summaries=object_summaries,
+            first_object_dict=first_object_dict,
+            updated_fields=updated_fields,
+            postprocess={},
+        )
+
+    effective_operation = operation or (
+        "edit_honeybee_objects" if is_batch else f"edit_honeybee_{edited_types[0]}"
+    )
+    postprocess_fields = [
+        "type" if field == "face_type" else field for field in updated_fields
+    ]
+    working_model, postprocess = apply_honeybee_postprocess(
+        model=working_model,
+        garden_id=manifest.garden_id,
+        model_identifier=str(resolved_model_target["model_identifier"]),
+        operation=effective_operation,
+        target=normalized_targets[0],
+        object_type=edited_types[0] if len(edited_types) == 1 else None,
+        object_types=edited_types if is_batch else None,
+        updated_fields=postprocess_fields,
+        strategy=postprocess_strategy,
+    )
+    updated_model_target, persisted_path = _save_changed_model(
+        garden_root=garden_root_path,
+        manifest=manifest,
+        model_target=resolved_model_target,
+        model=working_model,
+    )
+    return HoneybeeEditResult(
+        manifest=manifest,
+        resolved_model_target=resolved_model_target,
+        updated_model_target=updated_model_target,
+        persisted_path=persisted_path,
+        base_honeybee_model_changed=was_base,
+        receipt_status="persisted",
+        requested_count=requested_count,
+        normalized_targets=normalized_targets,
+        edited_types=edited_types,
+        edited_identifiers=edited_identifiers,
+        changed_identifiers=changed_identifiers,
+        object_summaries=object_summaries,
+        first_object_dict=first_object_dict,
+        updated_fields=updated_fields,
+        postprocess=postprocess,
+    )
+
+
+def _project_single_edit_response(
+    result: HoneybeeEditResult,
+    *,
+    operation: str,
+) -> dict[str, Any]:
+    return _edit_response(
+        manifest=result.manifest,
+        updated_model_target=result.updated_model_target,
+        persisted_path=result.persisted_path,
+        operation=operation,
+        target=result.normalized_targets[0],
+        object_dict=result.first_object_dict or {},
+        updated_fields=result.updated_fields,
+        postprocess=result.postprocess,
+    )
+
+
+def _project_batch_edit_response(
+    result: HoneybeeEditResult,
+    *,
+    operation: str = "edit_honeybee_objects",
+) -> dict[str, Any]:
+    if result.receipt_status == "no_change":
+        sample = result.edited_identifiers[:_MAX_BATCH_IDENTIFIER_SAMPLE]
+        summary_view: dict[str, Any] = {
+            "model_target": result.resolved_model_target,
+            "edited_count": 0,
+            "requested_count": result.requested_count,
+            "room_count": len(result.normalized_targets),
+            "updated_room_count": 0,
+            "updated_fields": result.updated_fields,
+            "object_types": result.edited_types,
+            "room_identifiers_sample": sample,
+            "updated_room_identifiers_sample": [],
+        }
+        return {
+            "target": result.normalized_targets[0],
+            "targets": result.normalized_targets,
+            "model_target": result.resolved_model_target,
+            "runtime_status": "no_change",
+            "summary_view": summary_view,
+            "persistence_receipt": make_persistence_receipt(
+                status="no_change",
+                garden_id=result.manifest.garden_id,
+                model_target=result.resolved_model_target,
+                persisted_path=result.persisted_path,
+                change_summary={
+                    "operation": operation,
+                    "targets": result.normalized_targets,
+                    "updated_fields": result.updated_fields,
+                    "edited_count": 0,
+                    "updated_room_count": 0,
+                },
+            ),
+            "report": make_report(
+                status="ok",
+                message="Honeybee Room Energy properties already match the requested values.",
+            ),
+        }
+
+    summary_view = {
+        "model_target": result.updated_model_target,
+        "edited_count": len(result.normalized_targets),
+        "requested_count": result.requested_count,
+        "updated_fields": result.updated_fields,
+        "object_types": result.edited_types,
+        "edited_identifiers": result.edited_identifiers,
+        "objects": result.object_summaries,
+    }
+    if result.edited_types == ["room"]:
+        summary_view["room_count"] = len(result.normalized_targets)
+        summary_view["updated_room_count"] = len(result.changed_identifiers)
+        summary_view["room_identifiers_sample"] = result.edited_identifiers[
+            :_MAX_BATCH_IDENTIFIER_SAMPLE
+        ]
+        summary_view["updated_room_identifiers_sample"] = result.changed_identifiers[
+            :_MAX_BATCH_IDENTIFIER_SAMPLE
+        ]
+
+    return attach_postprocess_result(
+        {
+            "target": result.normalized_targets[0],
+            "targets": result.normalized_targets,
+            "model_target": result.updated_model_target,
+            "summary_view": summary_view,
+            "persistence_receipt": make_persistence_receipt(
+                status="persisted",
+                garden_id=result.manifest.garden_id,
+                base_honeybee_model_changed=result.base_honeybee_model_changed,
+                model_target=result.updated_model_target,
+                persisted_path=result.persisted_path,
+                change_summary={
+                    "operation": operation,
+                    "targets": result.normalized_targets,
+                    "updated_fields": result.updated_fields,
+                    "object_types": result.edited_types,
+                    "edited_count": len(result.normalized_targets),
+                },
+            ),
+            "report": make_report(
+                status="ok",
+                message=(
+                    f"Edited {len(result.normalized_targets)} Honeybee object(s) "
+                    f"({', '.join(result.edited_types)})."
+                ),
+            ),
+        },
+        result.postprocess,
+    )
+
+
+def edit_honeybee_face(
+    *,
+    garden_root: str,
+    target: dict[str, Any],
+    model_target: dict[str, Any] | None = None,
+    display_name: str | None = None,
+    user_data: dict[str, Any] | None = None,
+    geometry: dict[str, Any] | None = None,
+    type: str | dict[str, Any] | None = None,
+    boundary_condition: str | dict[str, Any] | None = None,
+    construction: dict[str, Any] | str | None = None,
+    vent_crack: dict[str, Any] | None = None,
+    modifier: dict[str, Any] | str | None = None,
+    modifier_blk: dict[str, Any] | str | None = None,
+    reset_fields: list[str] | None = None,
+    postprocess_strategy: str | None = None,
+) -> dict[str, Any]:
+    """Edit one Honeybee Face by typed target."""
+    result = execute_honeybee_edit(
+        garden_root=garden_root,
+        target=target,
+        model_target=model_target,
+        fields={
+            "display_name": display_name,
+            "user_data": user_data,
+            "geometry": geometry,
+            "type": type,
+            "boundary_condition": boundary_condition,
+            "construction": construction,
+            "vent_crack": vent_crack,
+            "modifier": modifier,
+            "modifier_blk": modifier_blk,
+            "reset_fields": reset_fields,
+        },
+        operation="edit_honeybee_face",
+        expected_object_type="face",
+        postprocess_strategy=postprocess_strategy,
+    )
+    return _project_single_edit_response(result, operation="edit_honeybee_face")
+
+
+def edit_honeybee_room(
+    *,
+    garden_root: str,
+    target: dict[str, Any] | str,
+    model_target: dict[str, Any] | None = None,
+    display_name: str | None = None,
+    user_data: dict[str, Any] | None = None,
+    multiplier: int | None = None,
+    zone: str | None = None,
+    story: str | None = None,
+    exclude_floor_area: bool | None = None,
+    program_type: dict[str, Any] | str | None = None,
+    construction_set: dict[str, Any] | str | None = None,
+    hvac: dict[str, Any] | str | None = None,
+    people: dict[str, Any] | None = None,
+    lighting: dict[str, Any] | None = None,
+    electric_equipment: dict[str, Any] | None = None,
+    gas_equipment: dict[str, Any] | None = None,
+    service_hot_water: dict[str, Any] | None = None,
+    infiltration: dict[str, Any] | None = None,
+    ventilation: dict[str, Any] | None = None,
+    exhaust: dict[str, Any] | None = None,
+    zone_ventilation_fans: Any = None,
+    process_loads: Any = None,
+    internal_masses: Any = None,
+    shw: dict[str, Any] | None = None,
+    window_vent_control: dict[str, Any] | None = None,
+    daylighting_control: dict[str, Any] | None = None,
+    make_plenum: bool | dict[str, Any] | None = None,
+    make_ground: dict[str, Any] | str | None = None,
+    reset_fields: list[str] | None = None,
+    setpoint: dict[str, Any] | None = None,
+    modifier_set: dict[str, Any] | str | None = None,
+    postprocess_strategy: str | None = None,
+) -> dict[str, Any]:
+    """Edit one Honeybee Room by typed target."""
+    result = execute_honeybee_edit(
+        garden_root=garden_root,
+        target=target,
+        model_target=model_target,
+        fields={
+            "display_name": display_name,
+            "user_data": user_data,
+            "multiplier": multiplier,
+            "zone": zone,
+            "story": story,
+            "exclude_floor_area": exclude_floor_area,
+            "program_type": program_type,
+            "construction_set": construction_set,
+            "hvac": hvac,
+            "people": people,
+            "lighting": lighting,
+            "electric_equipment": electric_equipment,
+            "gas_equipment": gas_equipment,
+            "service_hot_water": service_hot_water,
+            "infiltration": infiltration,
+            "ventilation": ventilation,
+            "exhaust": exhaust,
+            "zone_ventilation_fans": zone_ventilation_fans,
+            "process_loads": process_loads,
+            "internal_masses": internal_masses,
+            "shw": shw,
+            "window_vent_control": window_vent_control,
+            "daylighting_control": daylighting_control,
+            "make_plenum": make_plenum,
+            "make_ground": make_ground,
+            "reset_fields": reset_fields,
+            "setpoint": setpoint,
+            "modifier_set": modifier_set,
+        },
+        operation="edit_honeybee_room",
+        expected_object_type="room",
+        postprocess_strategy=postprocess_strategy,
+    )
+    return _project_single_edit_response(result, operation="edit_honeybee_room")
+
+
+def edit_honeybee_shade(
+    *,
+    garden_root: str,
+    target: dict[str, Any],
+    model_target: dict[str, Any] | None = None,
+    display_name: str | None = None,
+    user_data: dict[str, Any] | None = None,
+    geometry: dict[str, Any] | None = None,
+    is_detached: bool | None = None,
+    construction: dict[str, Any] | None = None,
+    transmittance_schedule: dict[str, Any] | None = None,
+    pv_properties: dict[str, Any] | None = None,
+    modifier: dict[str, Any] | str | None = None,
+    modifier_blk: dict[str, Any] | str | None = None,
+    dynamic_group_identifier: str | None = None,
+    states: Any = None,
+    reset_fields: list[str] | None = None,
+    postprocess_strategy: str | None = None,
+) -> dict[str, Any]:
+    """Edit one Honeybee Shade by typed target."""
+    result = execute_honeybee_edit(
+        garden_root=garden_root,
+        target=target,
+        model_target=model_target,
+        fields={
+            "display_name": display_name,
+            "user_data": user_data,
+            "geometry": geometry,
+            "is_detached": is_detached,
+            "construction": construction,
+            "transmittance_schedule": transmittance_schedule,
+            "pv_properties": pv_properties,
+            "modifier": modifier,
+            "modifier_blk": modifier_blk,
+            "dynamic_group_identifier": dynamic_group_identifier,
+            "states": states,
+            "reset_fields": reset_fields,
+        },
+        operation="edit_honeybee_shade",
+        expected_object_type="shade",
+        postprocess_strategy=postprocess_strategy,
+    )
+    return _project_single_edit_response(result, operation="edit_honeybee_shade")
+
+
+def edit_honeybee_aperture(
+    *,
+    garden_root: str,
+    target: dict[str, Any],
+    model_target: dict[str, Any] | None = None,
+    display_name: str | None = None,
+    user_data: dict[str, Any] | None = None,
+    geometry: dict[str, Any] | None = None,
+    is_operable: bool | None = None,
+    construction: dict[str, Any] | None = None,
+    vent_opening: dict[str, Any] | None = None,
+    modifier: dict[str, Any] | str | None = None,
+    modifier_blk: dict[str, Any] | str | None = None,
+    dynamic_group_identifier: str | None = None,
+    states: Any = None,
+    reset_fields: list[str] | None = None,
+    postprocess_strategy: str | None = None,
+) -> dict[str, Any]:
+    """Edit one Honeybee Aperture by typed target."""
+    result = execute_honeybee_edit(
+        garden_root=garden_root,
+        target=target,
+        model_target=model_target,
+        fields={
+            "display_name": display_name,
+            "user_data": user_data,
+            "geometry": geometry,
+            "is_operable": is_operable,
+            "construction": construction,
+            "vent_opening": vent_opening,
+            "modifier": modifier,
+            "modifier_blk": modifier_blk,
+            "dynamic_group_identifier": dynamic_group_identifier,
+            "states": states,
+            "reset_fields": reset_fields,
+        },
+        operation="edit_honeybee_aperture",
+        expected_object_type="aperture",
+        postprocess_strategy=postprocess_strategy,
+    )
+    return _project_single_edit_response(result, operation="edit_honeybee_aperture")
+
+
+def edit_honeybee_door(
+    *,
+    garden_root: str,
+    target: dict[str, Any],
+    model_target: dict[str, Any] | None = None,
+    display_name: str | None = None,
+    user_data: dict[str, Any] | None = None,
+    geometry: dict[str, Any] | None = None,
+    is_glass: bool | None = None,
+    construction: dict[str, Any] | None = None,
+    vent_opening: dict[str, Any] | None = None,
+    modifier: dict[str, Any] | str | None = None,
+    modifier_blk: dict[str, Any] | str | None = None,
+    dynamic_group_identifier: str | None = None,
+    states: Any = None,
+    reset_fields: list[str] | None = None,
+    postprocess_strategy: str | None = None,
+) -> dict[str, Any]:
+    """Edit one Honeybee Door by typed target."""
+    result = execute_honeybee_edit(
+        garden_root=garden_root,
+        target=target,
+        model_target=model_target,
+        fields={
+            "display_name": display_name,
+            "user_data": user_data,
+            "geometry": geometry,
+            "is_glass": is_glass,
+            "construction": construction,
+            "vent_opening": vent_opening,
+            "modifier": modifier,
+            "modifier_blk": modifier_blk,
+            "dynamic_group_identifier": dynamic_group_identifier,
+            "states": states,
+            "reset_fields": reset_fields,
+        },
+        operation="edit_honeybee_door",
+        expected_object_type="door",
+        postprocess_strategy=postprocess_strategy,
+    )
+    return _project_single_edit_response(result, operation="edit_honeybee_door")
 
 
 def edit_honeybee_objects(
@@ -2985,28 +3476,8 @@ def edit_honeybee_objects(
             "reset_fields": reset_fields,
         },
     )
-    program_type = merged_energy["program_type"]
-    construction_set = merged_energy["construction_set"]
-    hvac = merged_energy["hvac"]
-    people = merged_energy["people"]
-    lighting = merged_energy["lighting"]
-    electric_equipment = merged_energy["electric_equipment"]
-    gas_equipment = merged_energy["gas_equipment"]
-    service_hot_water = merged_energy["service_hot_water"]
-    infiltration = merged_energy["infiltration"]
-    ventilation = merged_energy["ventilation"]
-    exhaust = merged_energy["exhaust"]
-    setpoint = merged_energy["setpoint"]
-    zone_ventilation_fans = merged_energy["zone_ventilation_fans"]
-    process_loads = merged_energy["process_loads"]
-    internal_masses = merged_energy["internal_masses"]
-    shw = merged_energy["shw"]
-    window_vent_control = merged_energy["window_vent_control"]
-    daylighting_control = merged_energy["daylighting_control"]
-    make_plenum = merged_energy["make_plenum"]
-    make_ground = merged_energy["make_ground"]
-    reset_fields = merged_energy["reset_fields"]
 
+    face_type_key = "type" if target is not None else "face_type"
     all_field_values: dict[str, Any] = {
         "display_name": display_name,
         "user_data": user_data,
@@ -3015,29 +3486,29 @@ def edit_honeybee_objects(
         "zone": zone,
         "story": story,
         "exclude_floor_area": exclude_floor_area,
-        "program_type": program_type,
-        "construction_set": construction_set,
-        "hvac": hvac,
-        "people": people,
-        "lighting": lighting,
-        "electric_equipment": electric_equipment,
-        "gas_equipment": gas_equipment,
-        "service_hot_water": service_hot_water,
-        "infiltration": infiltration,
-        "ventilation": ventilation,
-        "exhaust": exhaust,
-        "zone_ventilation_fans": zone_ventilation_fans,
-        "process_loads": process_loads,
-        "internal_masses": internal_masses,
-        "shw": shw,
-        "window_vent_control": window_vent_control,
-        "daylighting_control": daylighting_control,
-        "make_plenum": make_plenum,
-        "make_ground": make_ground,
-        "reset_fields": reset_fields,
-        "setpoint": setpoint,
+        "program_type": merged_energy["program_type"],
+        "construction_set": merged_energy["construction_set"],
+        "hvac": merged_energy["hvac"],
+        "people": merged_energy["people"],
+        "lighting": merged_energy["lighting"],
+        "electric_equipment": merged_energy["electric_equipment"],
+        "gas_equipment": merged_energy["gas_equipment"],
+        "service_hot_water": merged_energy["service_hot_water"],
+        "infiltration": merged_energy["infiltration"],
+        "ventilation": merged_energy["ventilation"],
+        "exhaust": merged_energy["exhaust"],
+        "zone_ventilation_fans": merged_energy["zone_ventilation_fans"],
+        "process_loads": merged_energy["process_loads"],
+        "internal_masses": merged_energy["internal_masses"],
+        "shw": merged_energy["shw"],
+        "window_vent_control": merged_energy["window_vent_control"],
+        "daylighting_control": merged_energy["daylighting_control"],
+        "make_plenum": merged_energy["make_plenum"],
+        "make_ground": merged_energy["make_ground"],
+        "reset_fields": merged_energy["reset_fields"],
+        "setpoint": merged_energy["setpoint"],
         "modifier_set": modifier_set,
-        "face_type": effective_face_type,
+        face_type_key: effective_face_type,
         "boundary_condition": boundary_condition,
         "vent_crack": vent_crack,
         "is_operable": is_operable,
@@ -3058,895 +3529,30 @@ def edit_honeybee_objects(
     if not updated_fields:
         raise ValueError("edit_honeybee_objects requires at least one edit input.")
 
-    # Single-target fast path preserves exact single-object response contract.
     if target is not None:
-        if isinstance(target, str):
-            _validate_fields_for_object_type(updated_fields, "room")
-            return edit_honeybee_room(
-                garden_root=garden_root,
-                target=target,
-                model_target=model_target,
-                display_name=display_name,
-                user_data=user_data,
-                multiplier=multiplier,
-                zone=zone,
-                story=story,
-                exclude_floor_area=exclude_floor_area,
-                program_type=program_type,
-                construction_set=construction_set,
-                hvac=hvac,
-                people=people,
-                lighting=lighting,
-                electric_equipment=electric_equipment,
-                gas_equipment=gas_equipment,
-                service_hot_water=service_hot_water,
-                infiltration=infiltration,
-                ventilation=ventilation,
-                exhaust=exhaust,
-                zone_ventilation_fans=zone_ventilation_fans,
-                process_loads=process_loads,
-                internal_masses=internal_masses,
-                shw=shw,
-                window_vent_control=window_vent_control,
-                daylighting_control=daylighting_control,
-                make_plenum=make_plenum,
-                make_ground=make_ground,
-                reset_fields=reset_fields,
-                setpoint=setpoint,
-                modifier_set=modifier_set,
-                postprocess_strategy=postprocess_strategy,
-            )
-        norm_target = normalize_honeybee_object_target(target)
-        obj_type = str(norm_target.get("object_type"))
-        _validate_fields_for_object_type(updated_fields, obj_type)
-        if obj_type == "room":
-            return edit_honeybee_room(
-                garden_root=garden_root,
-                target=norm_target,
-                model_target=model_target,
-                display_name=display_name,
-                user_data=user_data,
-                multiplier=multiplier,
-                zone=zone,
-                story=story,
-                exclude_floor_area=exclude_floor_area,
-                program_type=program_type,
-                construction_set=construction_set,
-                hvac=hvac,
-                people=people,
-                lighting=lighting,
-                electric_equipment=electric_equipment,
-                gas_equipment=gas_equipment,
-                service_hot_water=service_hot_water,
-                infiltration=infiltration,
-                ventilation=ventilation,
-                exhaust=exhaust,
-                zone_ventilation_fans=zone_ventilation_fans,
-                process_loads=process_loads,
-                internal_masses=internal_masses,
-                shw=shw,
-                window_vent_control=window_vent_control,
-                daylighting_control=daylighting_control,
-                make_plenum=make_plenum,
-                make_ground=make_ground,
-                reset_fields=reset_fields,
-                setpoint=setpoint,
-                modifier_set=modifier_set,
-                postprocess_strategy=postprocess_strategy,
-            )
-        if obj_type == "face":
-            return edit_honeybee_face(
-                garden_root=garden_root,
-                target=norm_target,
-                model_target=model_target,
-                display_name=display_name,
-                user_data=user_data,
-                geometry=geometry,
-                type=effective_face_type,
-                boundary_condition=boundary_condition,
-                construction=construction,
-                vent_crack=vent_crack,
-                modifier=modifier,
-                modifier_blk=modifier_blk,
-                reset_fields=reset_fields,
-                postprocess_strategy=postprocess_strategy,
-            )
-        if obj_type == "aperture":
-            return edit_honeybee_aperture(
-                garden_root=garden_root,
-                target=norm_target,
-                model_target=model_target,
-                display_name=display_name,
-                user_data=user_data,
-                geometry=geometry,
-                is_operable=is_operable,
-                construction=construction,
-                vent_opening=vent_opening,
-                modifier=modifier,
-                modifier_blk=modifier_blk,
-                dynamic_group_identifier=dynamic_group_identifier,
-                states=states,
-                reset_fields=reset_fields,
-                postprocess_strategy=postprocess_strategy,
-            )
-        if obj_type == "door":
-            return edit_honeybee_door(
-                garden_root=garden_root,
-                target=norm_target,
-                model_target=model_target,
-                display_name=display_name,
-                user_data=user_data,
-                geometry=geometry,
-                is_glass=is_glass,
-                construction=construction,
-                vent_opening=vent_opening,
-                modifier=modifier,
-                modifier_blk=modifier_blk,
-                dynamic_group_identifier=dynamic_group_identifier,
-                states=states,
-                reset_fields=reset_fields,
-                postprocess_strategy=postprocess_strategy,
-            )
-        return edit_honeybee_shade(
+        result = execute_honeybee_edit(
             garden_root=garden_root,
-            target=norm_target,
+            target=target,
             model_target=model_target,
-            display_name=display_name,
-            user_data=user_data,
-            geometry=geometry,
-            is_detached=is_detached,
-            construction=construction,
-            transmittance_schedule=transmittance_schedule,
-            pv_properties=pv_properties,
-            modifier=modifier,
-            modifier_blk=modifier_blk,
-            dynamic_group_identifier=dynamic_group_identifier,
-            states=states,
-            reset_fields=reset_fields,
+            fields=all_field_values,
             postprocess_strategy=postprocess_strategy,
         )
+        return _project_single_edit_response(
+            result,
+            operation=f"edit_honeybee_{result.edited_types[0]}",
+        )
 
-    # Batch path: targets or room_identifiers
-    garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(
-        garden_root_path,
-        model_target,
+    pure_room_energy_only = has_energy_dict or all(
+        field in ROOM_ENERGY_FIELDS for field in updated_fields
     )
-    expected_model_id = str(resolved_model_target["model_identifier"])
-    model = load_honeybee_model(garden_root_path, resolved_model_target)
-    rooms_by_identifier = {room.identifier: room for room in model.rooms}
-
-    normalized_targets: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str]] = set()
-    if room_identifiers is not None:
-        if not isinstance(room_identifiers, list) or not room_identifiers:
-            raise ValueError("room_identifiers must be a non-empty list of strings.")
-        _validate_fields_for_object_type(updated_fields, "room")
-        for index, identifier in enumerate(room_identifiers):
-            if not isinstance(identifier, str) or not identifier.strip():
-                raise ValueError(f"room_identifiers[{index}] must be a non-empty string.")
-            if identifier not in rooms_by_identifier:
-                raise ValueError(f"Honeybee Room not found: {identifier}")
-            key = ("room", identifier)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            normalized_targets.append(
-                make_honeybee_object_target(
-                    garden_id=manifest.garden_id,
-                    model_identifier=expected_model_id,
-                    object_type="room",
-                    object_identifier=identifier,
-                )
-            )
-    else:
-        if not isinstance(targets, list) or not targets:
-            raise ValueError("targets must be a non-empty list of Honeybee object targets.")
-        for index, raw_target in enumerate(targets):
-            try:
-                norm = normalize_honeybee_object_target(raw_target)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"targets[{index}] must be a Honeybee object typed target."
-                ) from exc
-            obj_type = str(norm.get("object_type"))
-            _validate_fields_for_object_type(updated_fields, obj_type)
-            if norm.get("garden_id") != manifest.garden_id:
-                raise ValueError(f"targets[{index}] belongs to a different Garden.")
-            if norm.get("model_identifier") != expected_model_id:
-                raise ValueError(
-                    f"targets[{index}] belongs to Honeybee model "
-                    f"{norm.get('model_identifier')!r}, expected {expected_model_id!r}."
-                )
-            key = (obj_type, str(norm["object_identifier"]))
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            find_object(model, norm)
-            normalized_targets.append(norm)
-
-    # Pre-resolve shared library objects & inputs once before mutating working_model.
-    resolved_program_type = None
-    if program_type is not None:
-        resolved_program_type = _program_type_from_input(
-            _library_object_dict_from_target(
-                garden_root=garden_root_path,
-                data=program_type,
-                field_name="program_type",
-                domain="honeybee_energy",
-                object_family="program_type",
-            ),
-            garden_root=garden_root_path,
-        )
-    resolved_construction_set = None
-    if construction_set is not None:
-        resolved_construction_set = _construction_set_from_input(
-            _library_object_dict_from_target(
-                garden_root=garden_root_path,
-                data=construction_set,
-                field_name="construction_set",
-                domain="honeybee_energy",
-                object_family="construction_set",
-            ),
-            garden_root=garden_root_path,
-        )
-    resolved_hvac = None
-    if hvac is not None:
-        resolved_hvac = _hvac_from_dict(
-            _library_object_dict_from_target(
-                garden_root=garden_root_path,
-                data=hvac,
-                field_name="hvac",
-                domain="honeybee_energy",
-                object_family="hvac",
-            ),
-            garden_root=garden_root_path,
-        )
-    resolved_ventilation = None
-    if ventilation is not None:
-        resolved_ventilation = _ventilation_from_dict(
-            _library_object_dict_from_target(
-                garden_root=garden_root_path,
-                data=ventilation,
-                field_name="ventilation",
-                domain="honeybee_energy",
-                object_family="load",
-            )
-        )
-    resolved_fans: tuple[str, list[Any]] | None = None
-    if zone_ventilation_fans is not None:
-        fan_op, fan_inputs = _parse_zone_ventilation_fan_update(zone_ventilation_fans)
-        fan_objs = []
-        for fan_input in fan_inputs:
-            fan_dict = _library_object_dict_from_target(
-                garden_root=garden_root_path,
-                data=fan_input,
-                field_name="zone_ventilation_fans",
-                domain="honeybee_energy",
-                object_family="zone_ventilation_fan",
-            )
-            fan_objs.append(_zone_ventilation_fan_from_dict(fan_dict))
-        resolved_fans = (fan_op, fan_objs)
-    resolved_people = (
-        _room_load_from_input(people, People, field_name="people", garden_root=garden_root_path)
-        if people is not None
-        else None
-    )
-    resolved_lighting = (
-        _room_load_from_input(lighting, Lighting, field_name="lighting", garden_root=garden_root_path)
-        if lighting is not None
-        else None
-    )
-    resolved_electric_equipment = (
-        _room_load_from_input(
-            electric_equipment,
-            ElectricEquipment,
-            field_name="electric_equipment",
-            garden_root=garden_root_path,
-        )
-        if electric_equipment is not None
-        else None
-    )
-    resolved_gas_equipment = (
-        _room_load_from_input(
-            gas_equipment,
-            GasEquipment,
-            field_name="gas_equipment",
-            garden_root=garden_root_path,
-        )
-        if gas_equipment is not None
-        else None
-    )
-    resolved_service_hot_water = (
-        _room_load_from_input(
-            service_hot_water,
-            ServiceHotWater,
-            field_name="service_hot_water",
-            garden_root=garden_root_path,
-        )
-        if service_hot_water is not None
-        else None
-    )
-    resolved_infiltration = (
-        _room_load_from_input(
-            infiltration,
-            Infiltration,
-            field_name="infiltration",
-            garden_root=garden_root_path,
-        )
-        if infiltration is not None
-        else None
-    )
-    resolved_exhaust = (
-        _exhaust_from_input(exhaust, garden_root=garden_root_path)
-        if exhaust is not None
-        else None
-    )
-    resolved_process_loads: tuple[str, list[Process]] | None = None
-    if process_loads is not None:
-        proc_op, proc_inputs = _parse_process_loads_update(process_loads)
-        proc_objs = (
-            [_process_from_input(item, garden_root=garden_root_path) for item in proc_inputs]
-            if proc_op != "clear"
-            else []
-        )
-        resolved_process_loads = (proc_op, proc_objs)
-    resolved_internal_masses: tuple[str, list[InternalMass]] | None = None
-    if internal_masses is not None:
-        mass_op, mass_inputs = _parse_internal_masses_update(internal_masses)
-        mass_objs = (
-            [_internal_mass_from_input(item, garden_root=garden_root_path) for item in mass_inputs]
-            if mass_op != "clear"
-            else []
-        )
-        resolved_internal_masses = (mass_op, mass_objs)
-    resolved_shw = _shw_from_input(shw, garden_root=garden_root_path) if shw is not None else None
-    resolved_window_vent_control = (
-        _window_vent_control_from_input(window_vent_control, garden_root=garden_root_path)
-        if window_vent_control is not None
-        else None
-    )
-    resolved_daylighting_control = (
-        _daylighting_control_from_input(daylighting_control)
-        if daylighting_control is not None
-        else None
-    )
-    validated_resets_by_type: dict[str, list[str]] = {}
-    if reset_fields is not None:
-        for t in {str(norm["object_type"]) for norm in normalized_targets}:
-            validated_resets_by_type[t] = _validate_reset_fields(reset_fields, object_type=t)
-    resolved_setpoint = None
-    if setpoint is not None:
-        resolved_setpoint = _setpoint_from_dict(
-            _library_object_dict_from_target(
-                garden_root=garden_root_path,
-                data=setpoint,
-                field_name="setpoint",
-                domain="honeybee_energy",
-                object_family="load",
-            )
-        )
-    resolved_modifier_set = None
-    if modifier_set is not None:
-        resolved_modifier_set = _modifier_set_from_dict(
-            _library_object_dict_from_target(
-                garden_root=garden_root_path,
-                data=modifier_set,
-                field_name="modifier_set",
-                domain="honeybee_radiance",
-                object_family="modifier_set",
-            )
-        )
-    resolved_construction_dict = None
-    if construction is not None:
-        resolved_construction_dict = _library_object_dict_from_target(
-            garden_root=garden_root_path,
-            data=construction,
-            field_name="construction",
-            domain="honeybee_energy",
-            object_family="construction",
-        )
-    resolved_transmittance_dict = None
-    if transmittance_schedule is not None:
-        resolved_transmittance_dict = _library_object_dict_from_target(
-            garden_root=garden_root_path,
-            data=transmittance_schedule,
-            field_name="transmittance_schedule",
-            domain="honeybee_energy",
-            object_family="schedule",
-        )
-    resolved_pv_dict = None
-    if pv_properties is not None:
-        resolved_pv_dict = _library_object_dict_from_target(
-            garden_root=garden_root_path,
-            data=pv_properties,
-            field_name="pv_properties",
-            domain="honeybee_energy",
-            object_family="pv_properties",
-        )
-    resolved_modifier = None
-    if modifier is not None:
-        resolved_modifier = _library_object_dict_from_target(
-            garden_root=garden_root_path,
-            data=modifier,
-            field_name="modifier",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-    resolved_modifier_blk = None
-    if modifier_blk is not None:
-        resolved_modifier_blk = _library_object_dict_from_target(
-            garden_root=garden_root_path,
-            data=modifier_blk,
-            field_name="modifier_blk",
-            domain="honeybee_radiance",
-            object_family="modifier",
-        )
-
-    if multiplier is not None and multiplier < 1:
-        raise ValueError("multiplier must be greater than or equal to 1.")
-
-    working_model = model.duplicate()
-    edited_types: list[str] = []
-    edited_identifiers: list[str] = []
-    changed_identifiers: list[str] = []
-    object_summaries: list[dict[str, Any]] = []
-
-    for norm in normalized_targets:
-        obj_type = str(norm["object_type"])
-        obj_id = str(norm["object_identifier"])
-        obj = find_object(working_model, norm)
-        if obj_type not in edited_types:
-            edited_types.append(obj_type)
-        edited_identifiers.append(obj_id)
-
-        if obj_type == "room":
-            if not isinstance(obj, Room):
-                raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Room.")
-            room_changed = False
-            if "room" in validated_resets_by_type:
-                if _apply_room_reset_fields(obj, validated_resets_by_type["room"]):
-                    room_changed = True
-            if display_name is not None:
-                obj.display_name = display_name
-                room_changed = True
-            if user_data is not None:
-                obj.user_data = dict(user_data)
-                room_changed = True
-            if multiplier is not None:
-                obj.multiplier = multiplier
-                room_changed = True
-            if zone is not None:
-                obj.zone = zone
-                room_changed = True
-            if story is not None:
-                obj.story = story
-                room_changed = True
-            if exclude_floor_area is not None:
-                obj.exclude_floor_area = exclude_floor_area
-                room_changed = True
-            energy = obj.properties.energy
-            for single_field, resolved_val in (
-                ("program_type", resolved_program_type),
-                ("construction_set", resolved_construction_set),
-                ("hvac", resolved_hvac),
-                ("people", resolved_people),
-                ("lighting", resolved_lighting),
-                ("electric_equipment", resolved_electric_equipment),
-                ("gas_equipment", resolved_gas_equipment),
-                ("service_hot_water", resolved_service_hot_water),
-                ("infiltration", resolved_infiltration),
-                ("ventilation", resolved_ventilation),
-                ("exhaust", resolved_exhaust),
-                ("shw", resolved_shw),
-                ("window_vent_control", resolved_window_vent_control),
-                ("daylighting_control", resolved_daylighting_control),
-                ("setpoint", resolved_setpoint),
-            ):
-                if resolved_val is None:
-                    continue
-                current_private = getattr(energy, f"_{single_field}", None)
-                if _serialized_hb_obj(current_private) != _serialized_hb_obj(resolved_val):
-                    setattr(energy, single_field, _duplicate_hb_obj(resolved_val))
-                    room_changed = True
-            if resolved_fans is not None:
-                if _apply_room_fans_batch(energy, resolved_fans[0], resolved_fans[1]):
-                    room_changed = True
-            if resolved_process_loads is not None:
-                if _apply_room_process_loads_batch(
-                    energy, resolved_process_loads[0], resolved_process_loads[1]
-                ):
-                    room_changed = True
-            if resolved_internal_masses is not None:
-                if _apply_room_internal_masses_batch(
-                    energy, resolved_internal_masses[0], resolved_internal_masses[1]
-                ):
-                    room_changed = True
-            if resolved_modifier_set is not None:
-                obj.properties.radiance.modifier_set = _duplicate_hb_obj(
-                    resolved_modifier_set
-                )
-                room_changed = True
-            if make_plenum is not None:
-                _apply_make_plenum(obj, make_plenum)
-                room_changed = True
-            if make_ground is not None:
-                _apply_make_ground(obj, make_ground, garden_root=garden_root_path)
-                room_changed = True
-            validate_honeybee_room(obj)
-            if room_changed:
-                changed_identifiers.append(obj_id)
-            if len(object_summaries) < 20:
-                object_summaries.append(object_summary(norm, obj.to_dict()))
-
-        elif obj_type == "face":
-            if not isinstance(obj, Face):
-                raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Face.")
-            if geometry is not None:
-                if norm.get("parent", {}).get("room_identifier"):
-                    raise ValueError(
-                        "Room-hosted Honeybee Face geometry updates are not supported in this edit slice."
-                    )
-                if obj.sub_faces or obj.indoor_shades or obj.outdoor_shades:
-                    raise ValueError(
-                        "Honeybee Face geometry updates are only supported when the Face has no child sub-faces or shades."
-                    )
-                face_dict = obj.to_dict()
-                face3d_from_dict(geometry)
-                face_dict["geometry"] = geometry
-                if display_name is not None:
-                    face_dict["display_name"] = display_name
-                if user_data is not None:
-                    face_dict["user_data"] = dict(user_data)
-                if effective_face_type is not None:
-                    face_dict["face_type"] = _face_type_from_input(
-                        effective_face_type
-                    ).name
-                if boundary_condition is not None:
-                    face_dict["boundary_condition"] = _boundary_condition_from_input(
-                        boundary_condition
-                    ).to_dict()
-                edited_face = Face.from_dict(face_dict)
-                validate_honeybee_face(edited_face)
-                working_model.remove_faces(face_ids=[obj.identifier])
-                working_model.add_face(edited_face)
-            else:
-                if display_name is not None:
-                    obj.display_name = display_name
-                if user_data is not None:
-                    obj.user_data = dict(user_data)
-                if effective_face_type is not None:
-                    obj.type = _face_type_from_input(effective_face_type)
-                if boundary_condition is not None:
-                    obj.boundary_condition = _boundary_condition_from_input(
-                        boundary_condition
-                    )
-                validate_honeybee_face(obj)
-                edited_face = obj
-            if "face" in validated_resets_by_type:
-                _apply_object_reset_fields(edited_face, validated_resets_by_type["face"])
-            if resolved_construction_dict is not None:
-                const_obj = _validate_face_construction(
-                    edited_face,
-                    _construction_from_dict(resolved_construction_dict),
-                )
-                edited_face.properties.energy.construction = _duplicate_hb_obj(const_obj)
-            if vent_crack is not None:
-                edited_face.properties.energy.vent_crack = _duplicate_hb_obj(
-                    _vent_crack_from_dict(vent_crack)
-                )
-            if resolved_modifier is not None:
-                edited_face.properties.radiance.modifier = _duplicate_hb_obj(
-                    _modifier_from_input(resolved_modifier)
-                )
-            if resolved_modifier_blk is not None:
-                edited_face.properties.radiance.modifier_blk = _duplicate_hb_obj(
-                    _modifier_from_input(resolved_modifier_blk)
-                )
-            changed_identifiers.append(obj_id)
-            if len(object_summaries) < 20:
-                object_summaries.append(object_summary(norm, edited_face.to_dict()))
-
-        elif obj_type == "aperture":
-            if not isinstance(obj, Aperture):
-                raise ValueError(
-                    f"Target {obj_id} does not resolve to a Honeybee Aperture."
-                )
-            _ensure_supported_surface_edit(
-                obj=obj,
-                geometry_changed=geometry is not None,
-                state_changed=(
-                    is_operable is not None and is_operable != obj.is_operable
-                ),
-                state_label="is_operable",
-            )
-            if geometry is None:
-                if display_name is not None:
-                    obj.display_name = display_name
-                if user_data is not None:
-                    obj.user_data = dict(user_data)
-                if is_operable is not None:
-                    obj.is_operable = is_operable
-                validate_honeybee_aperture(obj)
-                edited_ap = obj
-            else:
-                edited_ap = _edited_subface_from_geometry(
-                    obj,
-                    geometry=geometry,
-                    display_name=display_name,
-                    user_data=dict(user_data) if user_data is not None else None,
-                    state_field="is_operable",
-                    state_value=is_operable,
-                )
-                if obj.parent is None:
-                    working_model.remove_apertures(aperture_ids=[obj.identifier])
-                    working_model.add_aperture(edited_ap)
-                else:
-                    host = obj.parent
-                    if not isinstance(host, Face):
-                        raise ValueError("Hosted aperture parent must be a Honeybee Face.")
-                    _replace_hosted_subface(
-                        host,
-                        obj,
-                        edited_ap,
-                        list_name="_apertures",
-                        add_method_name="add_aperture",
-                    )
-                    validate_face_sub_faces(host)
-            if "aperture" in validated_resets_by_type:
-                _apply_object_reset_fields(edited_ap, validated_resets_by_type["aperture"])
-            _apply_energy_hot_swaps_to_subface(
-                edited_ap,
-                construction=resolved_construction_dict,
-                vent_opening=vent_opening,
-            )
-            _apply_radiance_hot_swaps(
-                edited_ap,
-                modifier=resolved_modifier,
-                modifier_blk=resolved_modifier_blk,
-                dynamic_group_identifier=dynamic_group_identifier,
-                states=states,
-                state_loader=_subface_state_from_dict,
-            )
-            changed_identifiers.append(obj_id)
-            if len(object_summaries) < 20:
-                object_summaries.append(object_summary(norm, edited_ap.to_dict()))
-
-        elif obj_type == "door":
-            if not isinstance(obj, Door):
-                raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Door.")
-            _ensure_supported_surface_edit(
-                obj=obj,
-                geometry_changed=geometry is not None,
-                state_changed=is_glass is not None and is_glass != obj.is_glass,
-                state_label="is_glass",
-                allow_geometry_update=True,
-            )
-            if geometry is None:
-                if display_name is not None:
-                    obj.display_name = display_name
-                if user_data is not None:
-                    obj.user_data = dict(user_data)
-                if is_glass is not None:
-                    obj.is_glass = is_glass
-                validate_honeybee_door(obj)
-                edited_door = obj
-            elif isinstance(obj.boundary_condition, Surface):
-                edited_door = _edit_surface_door_pair_geometry(
-                    working_model,
-                    obj,
-                    geometry=geometry,
-                    display_name=display_name,
-                    user_data=dict(user_data) if user_data is not None else None,
-                    is_glass=is_glass,
-                )
-            else:
-                edited_door = _edited_subface_from_geometry(
-                    obj,
-                    geometry=geometry,
-                    display_name=display_name,
-                    user_data=dict(user_data) if user_data is not None else None,
-                    state_field="is_glass",
-                    state_value=is_glass,
-                )
-                if obj.parent is None:
-                    working_model.remove_doors(door_ids=[obj.identifier])
-                    working_model.add_door(edited_door)
-                else:
-                    host = obj.parent
-                    if not isinstance(host, Face):
-                        raise ValueError("Hosted door parent must be a Honeybee Face.")
-                    _replace_hosted_subface(
-                        host,
-                        obj,
-                        edited_door,
-                        list_name="_doors",
-                        add_method_name="add_door",
-                    )
-                    validate_face_sub_faces(host)
-            if "door" in validated_resets_by_type:
-                _apply_object_reset_fields(edited_door, validated_resets_by_type["door"])
-            _apply_energy_hot_swaps_to_subface(
-                edited_door,
-                construction=resolved_construction_dict,
-                vent_opening=vent_opening,
-            )
-            _apply_radiance_hot_swaps(
-                edited_door,
-                modifier=resolved_modifier,
-                modifier_blk=resolved_modifier_blk,
-                dynamic_group_identifier=dynamic_group_identifier,
-                states=states,
-                state_loader=_subface_state_from_dict,
-            )
-            changed_identifiers.append(obj_id)
-            if len(object_summaries) < 20:
-                object_summaries.append(object_summary(norm, edited_door.to_dict()))
-
-        elif obj_type == "shade":
-            if not isinstance(obj, Shade):
-                raise ValueError(f"Target {obj_id} does not resolve to a Honeybee Shade.")
-            if is_detached and obj.parent is not None:
-                raise ValueError("Hosted Honeybee Shades cannot be set to detached directly.")
-            if geometry is None:
-                if display_name is not None:
-                    obj.display_name = display_name
-                if user_data is not None:
-                    obj.user_data = dict(user_data)
-                if is_detached is not None:
-                    obj.is_detached = is_detached
-                validate_honeybee_shade(obj)
-                edited_shade = obj
-            else:
-                edited_shade = _edited_shade_from_geometry(
-                    obj,
-                    geometry=geometry,
-                    display_name=display_name,
-                    user_data=dict(user_data) if user_data is not None else None,
-                    is_detached=is_detached,
-                )
-                if obj.parent is None:
-                    working_model.remove_shades(shade_ids=[obj.identifier])
-                    working_model.add_shade(edited_shade)
-                else:
-                    _replace_hosted_shade(obj.parent, obj, edited_shade)
-            if "shade" in validated_resets_by_type:
-                _apply_object_reset_fields(edited_shade, validated_resets_by_type["shade"])
-            _apply_energy_hot_swaps_to_shade(
-                edited_shade,
-                construction=resolved_construction_dict,
-                transmittance_schedule=resolved_transmittance_dict,
-                pv_properties=resolved_pv_dict,
-            )
-            _apply_radiance_hot_swaps(
-                edited_shade,
-                modifier=resolved_modifier,
-                modifier_blk=resolved_modifier_blk,
-                dynamic_group_identifier=dynamic_group_identifier,
-                states=states,
-                state_loader=_shade_state_from_dict,
-            )
-            changed_identifiers.append(obj_id)
-            if len(object_summaries) < 20:
-                object_summaries.append(object_summary(norm, edited_shade.to_dict()))
-
-    pure_room_energy_only = (
-        edited_types == ["room"]
-        and (
-            has_energy_dict
-            or all(field in _ENERGY_PROPERTIES_KEYS for field in updated_fields)
-        )
-    )
-    if (
-        pure_room_energy_only
-        and not changed_identifiers
-        and postprocess_strategy in {None, "none"}
-    ):
-        sample = edited_identifiers[:_MAX_BATCH_IDENTIFIER_SAMPLE]
-        summary_view = {
-            "model_target": resolved_model_target,
-            "edited_count": 0,
-            "requested_count": len(normalized_targets),
-            "room_count": len(normalized_targets),
-            "updated_room_count": 0,
-            "updated_fields": updated_fields,
-            "object_types": edited_types,
-            "room_identifiers_sample": sample,
-            "updated_room_identifiers_sample": [],
-        }
-        return {
-            "target": normalized_targets[0],
-            "targets": normalized_targets,
-            "model_target": resolved_model_target,
-            "runtime_status": "no_change",
-            "summary_view": summary_view,
-            "persistence_receipt": make_persistence_receipt(
-                status="no_change",
-                garden_id=manifest.garden_id,
-                model_target=resolved_model_target,
-                persisted_path=str(resolved_model_target.get("path", "")),
-                change_summary={
-                    "operation": "edit_honeybee_objects",
-                    "targets": normalized_targets,
-                    "updated_fields": updated_fields,
-                    "edited_count": 0,
-                    "updated_room_count": 0,
-                },
-            ),
-            "report": make_report(
-                status="ok",
-                message="Honeybee Room Energy properties already match the requested values.",
-            ),
-        }
-
-    postprocess_fields = [
-        "type" if field == "face_type" else field for field in updated_fields
-    ]
-    working_model, postprocess = apply_honeybee_postprocess(
-        model=working_model,
-        garden_id=manifest.garden_id,
-        model_identifier=expected_model_id,
+    result = execute_honeybee_edit(
+        garden_root=garden_root,
+        targets=targets,
+        room_identifiers=room_identifiers,
+        model_target=model_target,
+        fields=all_field_values,
         operation="edit_honeybee_objects",
-        target=normalized_targets[0],
-        object_type=edited_types[0] if len(edited_types) == 1 else None,
-        object_types=edited_types,
-        updated_fields=postprocess_fields,
-        strategy=postprocess_strategy,
+        postprocess_strategy=postprocess_strategy,
+        allow_no_change=pure_room_energy_only,
     )
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root=garden_root_path,
-        manifest=manifest,
-        model_target=resolved_model_target,
-        model=working_model,
-    )
-    summary_view: dict[str, Any] = {
-        "model_target": updated_model_target,
-        "edited_count": len(normalized_targets),
-        "requested_count": len(normalized_targets),
-        "updated_fields": updated_fields,
-        "object_types": edited_types,
-        "edited_identifiers": edited_identifiers,
-        "objects": object_summaries,
-    }
-    if edited_types == ["room"]:
-        summary_view["room_count"] = len(normalized_targets)
-        summary_view["updated_room_count"] = len(changed_identifiers)
-        summary_view["room_identifiers_sample"] = edited_identifiers[
-            :_MAX_BATCH_IDENTIFIER_SAMPLE
-        ]
-        summary_view["updated_room_identifiers_sample"] = changed_identifiers[
-            :_MAX_BATCH_IDENTIFIER_SAMPLE
-        ]
-
-    return attach_postprocess_result(
-        {
-            "target": normalized_targets[0],
-            "targets": normalized_targets,
-            "model_target": updated_model_target,
-            "summary_view": summary_view,
-            "persistence_receipt": make_persistence_receipt(
-                status="persisted",
-                garden_id=manifest.garden_id,
-                base_honeybee_model_changed=(
-                    manifest.base_honeybee_model == resolved_model_target
-                ),
-                model_target=updated_model_target,
-                persisted_path=persisted_path,
-                change_summary={
-                    "operation": "edit_honeybee_objects",
-                    "targets": normalized_targets,
-                    "updated_fields": updated_fields,
-                    "object_types": edited_types,
-                    "edited_count": len(normalized_targets),
-                },
-            ),
-            "report": make_report(
-                status="ok",
-                message=(
-                    f"Edited {len(normalized_targets)} Honeybee object(s) "
-                    f"({', '.join(edited_types)})."
-                ),
-            ),
-        },
-        postprocess,
-    )
+    return _project_batch_edit_response(result, operation="edit_honeybee_objects")

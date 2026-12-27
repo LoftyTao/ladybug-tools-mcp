@@ -27,19 +27,19 @@ from garden.paths import (
     simulation_folder_name,
     to_posix_relative,
 )
+from garden.radiance._common import _validate_target_garden
 from garden.radiance.sky import (
     RADIANCE_SKY_FILE_TARGET_TYPE,
     WEA_TARGET_TYPE,
     _resolve_epw_path,
 )
 from garden.run_ledger import RunManager, serialized_run_start
-from ladybug_tools_mcp.contracts import make_report
-from ladybug_tools_mcp.runtime_home import safe_ascii_temp_dir
+from garden.contracts import make_report
+from garden.paths import safe_ascii_temp_dir
 
 RADIANCE_RUN_TARGET_TYPE = "radiance_run"
 RADIANCE_RUN_DOMAIN = "honeybee_radiance"
 RADIANCE_RUNS_DIR = Path("runs") / "radiance"
-RADIANCE_RUN_INDEX = RADIANCE_RUNS_DIR / "index.json"
 
 SUPPORTED_RECIPES = {
     "point-in-time-grid",
@@ -161,11 +161,10 @@ _RADIANCE_RUNS = RunManager(
     default_recipe="point-in-time-grid",
     allowed_recipes=None,
     run_id_prefix="radiance",
-    target_run_id_required=False,
     not_found_label="Radiance",
     public_fields=RADIANCE_RUN_PUBLIC_FIELDS,
 )
-_RADIANCE_RUN_LEDGER = _RADIANCE_RUNS.ledger
+RADIANCE_RUNS = _RADIANCE_RUNS
 
 
 def _run_index_path(garden_root: Path) -> Path:
@@ -182,17 +181,6 @@ def _run_target(garden_id: str, run_id: str, recipe_name: str) -> dict[str, str]
 
 def _normalize_run_id(value: str | None) -> str:
     return _RADIANCE_RUNS.normalize_run_id(value)
-
-
-def _validate_target_garden(
-    *,
-    target: dict[str, Any],
-    manifest: GardenManifest,
-    field_name: str,
-) -> None:
-    garden_id = target.get("garden_id")
-    if garden_id != manifest.garden_id:
-        raise ValueError(f"{field_name} belongs to a different Garden.")
 
 
 def _model_path_from_target(garden_root: Path, model_target: dict[str, Any]) -> Path:
@@ -589,15 +577,15 @@ def _materialize_schedule_values(
                 garden_root=str(garden_root_path),
                 target=schedule,
             )["object_dict"]
-        elif target_type == "data_collection":
+        elif target_type in {"data_collection", "ladybug_data_collection"}:
             rel_path = schedule.get("path")
             if not isinstance(rel_path, str) or not rel_path:
-                raise ValueError("data_collection schedule target requires a path.")
-            from ladybug.datacollection import BaseCollection
+                raise ValueError(f"{target_type} schedule target requires a path.")
+            from garden.data_collection import _load_json_collection
 
             dc_path = (garden_root_path / rel_path).resolve()
             dc_path.relative_to(garden_root_path)
-            dc = BaseCollection.from_dict(json.loads(dc_path.read_text(encoding="utf-8")))
+            dc = _load_json_collection(dc_path)
             return [float(v) for v in dc.values]
         elif isinstance(schedule.get("object_dict"), dict):
             schedule = schedule["object_dict"]
@@ -660,11 +648,12 @@ def _materialize_schedule_values(
 def _materialize_schedule_input(
     *,
     garden_root_path: Path,
-    manifest: GardenManifest,
     run_dir: Path,
     schedule: Any,
+    manifest: GardenManifest | None = None,
 ) -> str | None:
     """Materialize a Garden schedule target, list, or inline CSV text into a .csv file."""
+    del manifest
     if schedule is None:
         return None
     if isinstance(schedule, str) and "\n" not in schedule and "," not in schedule:
@@ -757,14 +746,6 @@ def _run_record_by_id(garden_root: Path, run_id: str) -> dict[str, Any]:
     return _RADIANCE_RUNS.require(garden_root, run_id)
 
 
-def _run_id_from_target_or_value(
-    *,
-    run_target: dict[str, Any] | None,
-    run_id: str | None,
-) -> str:
-    return _RADIANCE_RUNS.resolve_run_id(run_target, run_id)
-
-
 def _outputs_map(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {str(item["name"]): item for item in record.get("outputs", [])}
 
@@ -785,15 +766,22 @@ def _recipe_output_specs(recipe_name_or_path: str) -> tuple[dict[str, Any], ...]
     return tuple(json.loads(package_path.read_text(encoding="utf-8"))["outputs"])
 
 
-def _missing_outputs(
-    recipe_name_or_path: str,
-    *,
-    simulation_id: str | None = None,
-) -> list[dict[str, Any]]:
+def _missing_outputs(recipe_name_or_path: str) -> list[dict[str, Any]]:
     return [
         {"name": spec["name"], "path": None, "exists": False}
         for spec in _recipe_output_specs(recipe_name_or_path)
     ]
+
+
+# Clean public aliases for shared Radiance / generic recipe runner helpers.
+resolve_sky_input = _resolve_sky_input
+resolve_wea_path = _resolve_wea_path
+radiance_parameters_from_input = _radiance_parameters_from_input
+normalize_grid_metrics = _normalize_grid_metrics
+materialize_schedule_values = _materialize_schedule_values
+materialize_schedule_input = _materialize_schedule_input
+write_text_input = _write_text_input
+recipe_output_specs = _recipe_output_specs
 
 
 def _recipe_log_status(
@@ -1088,7 +1076,6 @@ def run_radiance_recipe(
                 elif name == "schedule":
                     value = _materialize_schedule_input(
                         garden_root_path=garden_root_path,
-                        manifest=manifest,
                         run_dir=run_dir,
                         schedule=value,
                     )
@@ -1189,6 +1176,158 @@ def run_radiance_recipe(
 
 
 @serialized_run_start
+def launch_radiance_recipe_run(
+    *,
+    garden_root: str,
+    recipe_name: str,
+    recipe_source: str,
+    is_external_recipe: bool,
+    calculation_family: str,
+    calculation_type: str,
+    command_name: str,
+    model_target: dict[str, Any] | None,
+    model_path: Path | None,
+    model_display_name: str,
+    prepare_inputs: Any,
+    run_id: str | None = None,
+    workers: int | None = None,
+    reload_old: bool = False,
+    silent: bool = True,
+    debug_folder: str | None = None,
+) -> dict[str, Any]:
+    """Prepare run directory, register ledger record, and submit a background Radiance/Queenbee recipe."""
+    garden_root_path = _garden_root(garden_root)
+    manifest = GardenManifest.read(garden_root_path)
+    normalized_run_id = _normalize_run_id(run_id)
+    for record in _read_index(garden_root_path):
+        if record.get("run_id") == normalized_run_id:
+            existing_status = str(record.get("status", "unknown"))
+            return _run_response(
+                garden_root_path=garden_root_path,
+                manifest=manifest,
+                record=record,
+                message=(
+                    f"Radiance run already exists with status {existing_status}; "
+                    "returning the existing run target."
+                ),
+                report_status="ok" if existing_status in {"running", "completed"} else "warning",
+                warnings=[
+                    "No new recipe was started because run_id already exists. "
+                    "Use a different run_id for a fresh run."
+                ],
+            )
+
+    run_dir = (
+        garden_root_path
+        / RADIANCE_RUNS_DIR
+        / simulation_folder_name(f"{model_display_name}_{normalized_run_id}")
+    ).resolve()
+    run_dir.relative_to(garden_root_path)
+    run_folder = to_posix_relative(run_dir, garden_root_path)
+    _RADIANCE_RUNS.prepare_folder(
+        garden_root_path,
+        run_folder,
+        recipe=recipe_name,
+        model_target=model_target or {"model_identifier": model_display_name},
+        preserve_other_recipes=True,
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _clear_recipe_status_logs(run_dir, recipe_name, simulation_id=normalized_run_id)
+
+    resolved_inputs = prepare_inputs(run_dir) if callable(prepare_inputs) else dict(prepare_inputs)
+
+    resolved_debug_folder: str | None = None
+    if debug_folder:
+        dbg_path = Path(debug_folder).expanduser()
+        dbg_path = (garden_root_path / dbg_path).resolve() if not dbg_path.is_absolute() else dbg_path.resolve()
+        dbg_path.relative_to(garden_root_path)
+        dbg_path.mkdir(parents=True, exist_ok=True)
+        resolved_debug_folder = str(dbg_path)
+
+    target = _run_target(manifest.garden_id, normalized_run_id, recipe_name)
+    record: dict[str, Any] = {
+        "run_id": normalized_run_id,
+        "simulation_id": normalized_run_id,
+        "target": target,
+        "recipe": recipe_name,
+        "recipe_source": recipe_source,
+        "is_external_recipe": is_external_recipe,
+        "calculation_family": calculation_family,
+        "calculation_type": calculation_type,
+        "command_name": command_name,
+        "status": "running",
+        "created_at": utc_now_iso(),
+        "model_target": model_target,
+        "model_display_name": model_display_name,
+        "model_path": to_posix_relative(model_path, garden_root_path) if model_path else None,
+        "run_folder": run_folder,
+        "debug_folder": (
+            to_posix_relative(Path(resolved_debug_folder), garden_root_path)
+            if resolved_debug_folder
+            else None
+        ),
+        "outputs": _missing_outputs(recipe_source),
+        "workers": workers,
+        "warnings": [],
+    }
+    _upsert_record(garden_root_path, record)
+
+    try:
+        proc = _submit_radiance_background(
+            garden_root=str(garden_root_path),
+            recipe_name=recipe_name,
+            recipe_source=recipe_source,
+            inputs=resolved_inputs,
+            run_id=normalized_run_id,
+            model_target=model_target or {},
+            calculation_family=calculation_family,
+            calculation_type=calculation_type,
+            command_name=recipe_name,
+            workers=workers,
+            reload_old=reload_old,
+            silent=silent,
+            debug_folder=resolved_debug_folder,
+        )
+    except Exception as exc:
+        record.update(
+            {
+                "status": "failed",
+                "completed_at": utc_now_iso(),
+                "outputs": _missing_outputs(recipe_source),
+                "warnings": [f"Recipe could not be started: {exc}"],
+            }
+        )
+        _upsert_record(garden_root_path, record)
+        return _run_response(
+            garden_root_path=garden_root_path,
+            manifest=manifest,
+            record=record,
+            message="Recipe could not be started; run record was saved.",
+            report_status="error",
+        )
+
+    worker_pid = getattr(proc, "pid", None)
+    if worker_pid is not None:
+        latest = _RADIANCE_RUNS.get(garden_root_path, normalized_run_id)
+        if latest is not None:
+            record = dict(latest)
+        record["worker_pid"] = worker_pid
+        _upsert_record(garden_root_path, record)
+
+    return _run_response(
+        garden_root_path=garden_root_path,
+        manifest=manifest,
+        record=record,
+        message=(
+            f"Started recipe '{recipe_name}' in background."
+            if record.get("status") == "running"
+            else f"Recipe '{recipe_name}' finished with status {record.get('status')}."
+        ),
+        report_status="error" if record.get("status") == "failed" else "ok",
+    )
+
+
+@serialized_run_start
 def _start_radiance_run(
     *,
     garden_root: str,
@@ -1269,7 +1408,6 @@ def _start_radiance_run(
     if recipe_inputs.get("schedule") is not None:
         recipe_inputs["schedule"] = _materialize_schedule_input(
             garden_root_path=garden_root_path,
-            manifest=manifest,
             run_dir=run_dir,
             schedule=recipe_inputs["schedule"],
         )
@@ -1301,7 +1439,7 @@ def _start_radiance_run(
             if resolved_debug_folder
             else None
         ),
-        "outputs": _missing_outputs(recipe_name, simulation_id=run_id),
+        "outputs": _missing_outputs(recipe_name),
         "workers": workers,
         "warnings": [],
     }
@@ -1333,7 +1471,7 @@ def _start_radiance_run(
             {
                 "status": "failed",
                 "completed_at": utc_now_iso(),
-                "outputs": _missing_outputs(recipe_name, simulation_id=run_id),
+                "outputs": _missing_outputs(recipe_name),
                 "warnings": [f"Radiance recipe could not be started: {exc}"],
             }
         )
@@ -1607,7 +1745,6 @@ def start_radiance_imageless_annual_glare(
     wea_target: dict[str, Any] | None = None,
     wea_path: str | None = None,
     weather_file_target: dict[str, Any] | None = None,
-    view_filter: str = "*",
     grid_filter: str = "*",
     north: float | None = None,
     schedule: Any = None,
@@ -1697,35 +1834,6 @@ def start_radiance_imageless_annual_glare(
     return result
 
 
-def list_radiance_runs(
-    *,
-    garden_root: str,
-    status: str | None = None,
-) -> dict[str, Any]:
-    """List Radiance simulation runs registered in a Garden."""
-    garden_root_path = _garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    records = [
-        _public_run(
-            _reconcile_running_record(garden_root_path=garden_root_path, record=record)
-        )
-        for record in _read_index(garden_root_path)
-    ]
-    if status:
-        records = [record for record in records if record.get("status") == status]
-    return {
-        "matches": records,
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "count": len(records),
-            "status": status or "all",
-        },
-        "report": make_report(
-            status="ok", message=f"Found {len(records)} Radiance run(s)."
-        ),
-    }
-
-
 def get_radiance_run(
     *,
     garden_root: str,
@@ -1735,8 +1843,9 @@ def get_radiance_run(
     """Get one Radiance simulation run record."""
     garden_root_path = _garden_root(garden_root)
     manifest = GardenManifest.read(garden_root_path)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(garden_root_path, resolved_run_id)
+    resolved_run_id, record = _RADIANCE_RUNS.resolve_record(
+        garden_root_path, run_target, run_id, garden_id=manifest.garden_id
+    )
     record = _reconcile_running_record(garden_root_path=garden_root_path, record=record)
     return _run_response(
         garden_root_path=garden_root_path,
@@ -1744,33 +1853,6 @@ def get_radiance_run(
         record=record,
         message=f"Radiance run returned: {resolved_run_id}",
     )
-
-
-def list_radiance_run_outputs(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """List output files for one Radiance simulation run."""
-    garden_root_path = _garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_run_id = _run_id_from_target_or_value(run_target=run_target, run_id=run_id)
-    record = _run_record_by_id(garden_root_path, resolved_run_id)
-    record = _reconcile_running_record(garden_root_path=garden_root_path, record=record)
-    outputs = list(record.get("outputs", []))
-    return {
-        "matches": outputs,
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "run_id": resolved_run_id,
-            "count": len(outputs),
-        },
-        "report": make_report(
-            status="ok",
-            message=f"Found {len(outputs)} output(s) for Radiance run {resolved_run_id}.",
-        ),
-    }
 
 
 def start_radiance_compliance_run(
@@ -1965,6 +2047,7 @@ def start_radiance_simulation(
             recipe=normalized_recipe,
             model_target=model_target,
             weather_file_target=weather_file_target,
+            schedule=_opt("schedule", schedule),
             radiance_parameters=radiance_parameters,
             recipe_options=comfort_options,
             run_id=run_id,
@@ -2057,7 +2140,6 @@ def start_radiance_simulation(
             wea_target=wea_target,
             wea_path=wea_path,
             weather_file_target=weather_file_target,
-            view_filter=resolved_view_filter,
             grid_filter=resolved_grid_filter,
             north=north,
             schedule=_opt("schedule", schedule),

@@ -324,11 +324,8 @@ class CavityMaterial(_ThermMaterialBase):
     def to_therm_xml_str(self):
         """Get an THERM XML string of the material."""
         xml_root = self.to_therm_xml()
-        try:  # try to indent the XML to make it read-able
-            ET.indent(xml_root)
-            return ET.tostring(xml_root, encoding='unicode')
-        except AttributeError:  # we are in Python 2 and no indent is available
-            return ET.tostring(xml_root)
+        ET.indent(xml_root)
+        return ET.tostring(xml_root, encoding='unicode')
 
     def to_dict(self, abridged=False):
         """CavityMaterial dictionary representation."""

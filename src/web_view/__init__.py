@@ -23,7 +23,6 @@ from web_view.launcher import (
     stop_rune_viewer,
 )
 from web_view.server import (
-    get_rune_web_server_info,
     start_rune_web_server,
     stop_all_rune_web_servers,
     stop_rune_web_server,
@@ -33,6 +32,7 @@ from web_view.protocol import (
     CAPTURE_REQUEST_RELATIVE_PATH,
     INTERACTION_STATE_RELATIVE_PATH,
     PRESENT_RELATIVE_PATH,
+    _resolve_garden,
     capture_output_paths,
     ensure_initial_interaction_state,
     ensure_initial_present,
@@ -80,11 +80,6 @@ _CHART_PRODUCERS = {
     "psychrometric_chart_to_visualization_set",
     "adaptive_chart_to_visualization_set",
 }
-
-
-def _resolve_garden(garden_root: str) -> tuple[Path, GardenManifest]:
-    root = Path(garden_root).expanduser().resolve()
-    return root, GardenManifest.read(root)
 
 
 def _session_path(garden_root: Path) -> Path:
@@ -470,6 +465,56 @@ def preview_event_garden_root(
     if not garden_root:
         return None
     return windows_path_key(Path(garden_root).expanduser().resolve())
+
+
+class CodeModePreviewBatch:
+    """Accumulate and coalesce per-Garden Rune preview updates during one Code Mode block."""
+
+    def __init__(self) -> None:
+        self._pending: dict[str, tuple[str, Any, Any]] = {}
+        self._changed_targets: dict[str, list[dict[str, Any]]] = {}
+        self._changed_keys: dict[str, set[tuple[str, ...]]] = {}
+
+    def __bool__(self) -> bool:
+        return bool(self._pending)
+
+    def record(self, *, tool_name: str, arguments: Any, result: Any) -> None:
+        try:
+            garden_key = preview_event_garden_root(
+                tool_name=tool_name,
+                arguments=arguments,
+                result=result,
+            )
+        except Exception:
+            return
+        if garden_key is None:
+            return
+        self._pending[garden_key] = (tool_name, arguments, result)
+        bucket = self._changed_targets.setdefault(garden_key, [])
+        seen_keys = self._changed_keys.setdefault(garden_key, set())
+        for target in extract_changed_targets(result=result, arguments=arguments):
+            key = (
+                str(target.get("target_type") or ""),
+                str(target.get("domain") or ""),
+                str(target.get("model_identifier") or ""),
+                str(target.get("object_type") or ""),
+                str(target.get("object_identifier") or target.get("identifier") or ""),
+            )
+            if key not in seen_keys:
+                seen_keys.add(key)
+                bucket.append(target)
+
+    def flush(self) -> None:
+        for garden_key, (tool_name, arguments, result) in self._pending.items():
+            try:
+                maybe_record_code_mode_preview(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    result=result,
+                    changed_targets=list(self._changed_targets.get(garden_key, ())),
+                )
+            except Exception:
+                continue
 
 
 def maybe_record_code_mode_preview(
@@ -901,6 +946,7 @@ def capture_web_view(
 __all__ = [
     "CAPTURES_DIR_RELATIVE_PATH",
     "CAPTURE_REQUEST_RELATIVE_PATH",
+    "CodeModePreviewBatch",
     "INTERACTION_STATE_RELATIVE_PATH",
     "PRESENT_RELATIVE_PATH",
     "SUPPORTED_PREVIEW_KINDS",
@@ -912,7 +958,6 @@ __all__ = [
     "ensure_initial_interaction_state",
     "ensure_initial_present",
     "extract_changed_targets",
-    "get_rune_web_server_info",
     "get_web_view_context",
     "interaction_state_file_path",
     "is_rune_viewer_running",

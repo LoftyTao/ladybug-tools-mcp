@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,17 +30,19 @@ from honeybee_radiance_command.pcond import Pcond
 from honeybee_radiance_command.pfilt import Pfilt
 from honeybee_radiance_command.ra_gif import Ra_GIF
 
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 from garden.honeybee_core.model_io import load_honeybee_model, resolve_model_target
 from garden.ladybug_tools_config import apply_ladybug_tools_runtime_to_path
-from garden.manifest import GardenManifest, utc_now_iso
-from garden.paths import slugify_name, to_posix_relative
+from garden.manifest import GardenManifest
+from garden.paths import resolve_contained_path, slugify_name, to_posix_relative
+from garden.radiance._common import _register_artifact
+from garden.radiance.grids import grid_directories, output_paths, result_identifier, select_grid_folder
 from garden.radiance.run import (
     RADIANCE_RUN_DOMAIN,
     RADIANCE_RUN_TARGET_TYPE,
     _read_index,
     _reconcile_running_record,
-    _run_id_from_target_or_value,
+    _RADIANCE_RUNS,
 )
 from garden.visualize.artifacts import save_visualization_set
 
@@ -53,15 +56,6 @@ GRID_DISPLAY_MODES = {"Surface", "SurfaceWithEdges", "Wireframe", "Points"}
 MODEL_COLOR_BY = {"type", "boundary_condition", "none"}
 MIN_FALSECOLOR_HDR_BYTES = 128
 
-_DEFAULT_GRID_OUTPUT_NAMES: dict[str, tuple[str, ...]] = {
-    "direct-sun-hours": ("cumulative-sun-hours", "direct-sun-hours", "results"),
-    "cumulative-radiation": ("cumulative-radiation", "average-irradiance", "results"),
-    "annual-irradiance": ("results", "cumulative-radiation", "average-irradiance", "peak-irradiance"),
-    "pmv-comfort-map": ("tcp", "hsp", "csp", "temperature", "condition", "pmv"),
-    "utci-comfort-map": ("tcp", "hsp", "csp", "temperature", "condition", "utci"),
-    "adaptive-comfort-map": ("tcp", "hsp", "csp", "temperature", "condition", "degrees-from-neutral"),
-}
-
 
 def _garden_root(value: str | Path) -> Path:
     return Path(value).expanduser().resolve()
@@ -73,14 +67,8 @@ def _run_record(
     run_target: dict[str, Any] | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    resolved_run_id = _run_id_from_target_or_value(
-        run_target=run_target,
-        run_id=run_id,
-    )
-    for record in _read_index(garden_root):
-        if record.get("run_id") == resolved_run_id:
-            return _reconcile_running_record(garden_root_path=garden_root, record=record)
-    raise ValueError(f"Radiance run was not found: {resolved_run_id}")
+    _, record = _RADIANCE_RUNS.resolve_record(garden_root, run_target, run_id)
+    return _reconcile_running_record(garden_root_path=garden_root, record=record)
 
 
 def _latest_completed_view_run(garden_root: Path) -> dict[str, Any]:
@@ -121,22 +109,17 @@ def _require_completed(record: dict[str, Any]) -> None:
         raise ValueError("Radiance visual postprocess requires a completed radiance_run.")
 
 
-def _output_map(record: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {str(item.get("name")): item for item in record.get("outputs", [])}
-
-
 def _resolve_output_path(
     garden_root: Path,
     record: dict[str, Any],
     output_name: str,
 ) -> Path:
-    output = _output_map(record).get(output_name)
-    if not output or not output.get("path"):
+    output = output_paths(record).get(output_name)
+    if not output:
         raise ValueError(f"Radiance run output was not found: {output_name}")
-    path = (garden_root / str(output["path"])).resolve()
-    path.relative_to(garden_root)
+    path = resolve_contained_path(garden_root, output, label="Radiance output")
     if not path.exists():
-        raise ValueError(f"Radiance run output path does not exist: {output['path']}")
+        raise ValueError(f"Radiance run output path does not exist: {output}")
     return path
 
 
@@ -155,24 +138,6 @@ def _image_target(
         "path": path,
         "format": image_format,
     }
-
-
-def _register_artifact(
-    manifest: GardenManifest,
-    *,
-    artifact_type: str,
-    name: str,
-    path: str,
-    source: dict[str, Any],
-) -> dict[str, Any]:
-    record = {
-        "artifact_type": artifact_type,
-        "name": name,
-        "path": path,
-        "source": source,
-        "created_at": utc_now_iso(),
-    }
-    return manifest.upsert_artifact(record)
 
 
 def _save_image_artifact(
@@ -545,26 +510,13 @@ def radiance_hdr_to_gif(
     return saved
 
 
-def _grid_data_dirs(root: Path) -> list[Path]:
-    if root.is_file():
-        return []
-    dirs = []
-    if (root / "grids_info.json").is_file():
-        dirs.append(root)
-    for info in sorted(root.rglob("grids_info.json")):
-        folder = info.parent
-        if folder not in dirs:
-            dirs.append(folder)
-    return dirs
-
-
 def _grid_folder_summary(garden_root: Path, folder: Path) -> dict[str, Any]:
-    info_path = folder / "grids_info.json"
+    info_path = resolve_contained_path(folder, "grids_info.json", label="Grid metadata")
     grids = json.loads(info_path.read_text(encoding="utf-8"))
     result_files = [
-        path
-        for path in sorted(folder.iterdir())
-        if path.is_file() and path.name not in {"grids_info.json", "vis_metadata.json"}
+        path.relative_to(folder).as_posix()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file() and path.suffix.lower() in {".npy", ".ill", ".res", ".csv", ".da", ".cda", ".udi", ".ase", ".ga"}
     ]
     sensor_count = sum(int(grid.get("count", 0)) for grid in grids)
     return {
@@ -574,7 +526,7 @@ def _grid_folder_summary(garden_root: Path, folder: Path) -> dict[str, Any]:
         "sensor_count": sensor_count,
         "grid_identifiers": [grid.get("full_id") or grid.get("name") for grid in grids],
         "result_file_count": len(result_files),
-        "result_files": [path.name for path in result_files],
+        "result_files": result_files,
         "has_vis_metadata": (folder / "vis_metadata.json").is_file(),
     }
 
@@ -592,23 +544,20 @@ def list_radiance_grid_results(
     _validate_run_target_garden(record, manifest)
     _require_completed(record)
     matches = []
-    for output in record.get("outputs", []):
-        if not output.get("path"):
-            continue
-        output_path = (garden_root_path / str(output["path"])).resolve()
-        output_path.relative_to(garden_root_path)
-        if not output_path.exists():
-            continue
-        for folder in _grid_data_dirs(output_path):
-            summary = _grid_folder_summary(garden_root_path, folder)
-            summary.update(
-                {
-                    "run_id": record.get("run_id"),
-                    "recipe": record.get("recipe"),
-                    "output_name": output.get("name"),
-                }
-            )
-            matches.append(summary)
+    seen: set[Path] = set()
+    outputs = output_paths(record)
+    for output_name, path in sorted(outputs.items(), key=lambda item: len(item[1]), reverse=True):
+        output_path = resolve_contained_path(garden_root_path, path, label="Radiance output")
+        for folder in grid_directories(output_path):
+            if folder in seen:
+                continue
+            seen.add(folder)
+            matches.append({
+                **_grid_folder_summary(garden_root_path, folder),
+                "run_id": record.get("run_id"),
+                "recipe": record.get("recipe"),
+                "output_name": output_name,
+            })
     return {
         "matches": matches,
         "grids": matches,
@@ -636,71 +585,15 @@ def _resolve_grid_data_path(
     if grid_data_path is not None:
         path = (garden_root / grid_data_path).resolve()
         path.relative_to(garden_root)
-    else:
-        if record is None:
-            raise ValueError("Provide grid_data_path or run_target/run_id.")
-        recipe_name = str(record.get("recipe") or "").strip().lower()
-        candidates_to_try: list[str] = []
-        if output_name:
-            candidates_to_try.append(output_name)
-        else:
-            candidates_to_try.extend(_DEFAULT_GRID_OUTPUT_NAMES.get(recipe_name, ()))
-            if "results" not in candidates_to_try:
-                candidates_to_try.append("results")
-
-        resolved_base: Path | None = None
-        output_map = _output_map(record)
-        for candidate_name in candidates_to_try:
-            item = output_map.get(candidate_name)
-            if not item or not item.get("path"):
-                continue
-            candidate_path = (garden_root / str(item["path"])).resolve()
-            candidate_path.relative_to(garden_root)
-            if not candidate_path.exists():
-                continue
-            check_path = (
-                (candidate_path / result_subfolder).resolve()
-                if result_subfolder
-                else candidate_path
-            )
-            check_path.relative_to(garden_root)
-            if _grid_data_dirs(check_path):
-                resolved_base = check_path
-                break
-
-        if resolved_base is None and not output_name:
-            for item in record.get("outputs", []):
-                if not item.get("path"):
-                    continue
-                candidate_path = (garden_root / str(item["path"])).resolve()
-                candidate_path.relative_to(garden_root)
-                if not candidate_path.exists():
-                    continue
-                check_path = (
-                    (candidate_path / result_subfolder).resolve()
-                    if result_subfolder
-                    else candidate_path
-                )
-                check_path.relative_to(garden_root)
-                if _grid_data_dirs(check_path):
-                    resolved_base = check_path
-                    break
-
-        if resolved_base is not None:
-            path = _grid_data_dirs(resolved_base)[0]
-        else:
-            fallback_name = output_name or (candidates_to_try[0] if candidates_to_try else "results")
-            path = _resolve_output_path(garden_root, record, fallback_name)
-            if result_subfolder:
-                path = (path / result_subfolder).resolve()
-                path.relative_to(garden_root)
-            candidates = _grid_data_dirs(path)
-            if not candidates:
-                raise ValueError("No Radiance grid result folders with grids_info.json found.")
-            path = candidates[0]
-    if not path.is_dir() or not (path / "grids_info.json").is_file():
-        raise ValueError("grid_data_path must be a folder containing grids_info.json.")
-    return path
+        if not resolve_contained_path(path, "grids_info.json").is_file():
+            raise ValueError("grid_data_path must be a folder containing grids_info.json.")
+        return path
+    if record is None:
+        raise ValueError("Provide grid_data_path or run_target/run_id.")
+    selected = select_grid_folder(garden_root, record, output_name, result_subfolder)
+    if selected is None:
+        raise ValueError("Select a scalar Radiance output with grids_info.json, such as da or average-irradiance.")
+    return selected[1]
 
 
 def radiance_grid_result_to_visualization_set(
@@ -718,7 +611,7 @@ def radiance_grid_result_to_visualization_set(
     hide_color_by: bool = True,
     grid_data_display_mode: str = "Surface",
     active_grid_data: str | None = None,
-    name: str = "radiance_grid_result",
+    name: str | None = None,
     return_visualization_set: bool = True,
 ) -> dict[str, Any]:
     """Translate Radiance SensorGrid result folders into a VisualizationSet."""
@@ -758,6 +651,12 @@ def radiance_grid_result_to_visualization_set(
         raise ValueError("RAD_Grid_Result_To_Visualization_Set requires a model target.")
     _, resolved_model_target = resolve_model_target(garden_root_path, resolved_model_target)
     model = load_honeybee_model(garden_root_path, resolved_model_target)
+    if name is None:
+        name = result_identifier(
+            record["run_id"] if record else resolved_model_target["model_identifier"],
+            output_name or grid_folder.name, to_posix_relative(grid_folder, garden_root_path),
+            resolved_model_target["model_identifier"], active_grid_data,
+        )
     safe_name = slugify_name(name)
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
         vis_set = model_to_vis_set(
@@ -859,7 +758,7 @@ def _run_radiance_shell(
     env = _subprocess_env()
     temp_val = env.get("TEMP") or env.get("TMP") or ""
     if not temp_val or not temp_val.isascii():
-        from ladybug_tools_mcp.runtime_home import safe_ascii_temp_dir
+        from garden.paths import safe_ascii_temp_dir
 
         ascii_temp = str(safe_ascii_temp_dir(cwd, f"rad_{tool_name}"))
         env["TEMP"] = ascii_temp
@@ -922,7 +821,6 @@ def _run_hdr_transform(
     name: str | None,
     command: Any,
     output_path: Path,
-    output_subdir: str,
 ) -> dict[str, Any]:
     garden_root_path = _garden_root(garden_root)
     if record is not None:
@@ -976,9 +874,12 @@ def _run_hdr_transform(
 
 def _parse_evalglare_output(stdout: str) -> dict[str, Any]:
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-    metrics: dict[str, float] = {}
-    glare_sources: list[dict[str, float | int]] = []
+    metrics: dict[str, float | None] = {}
+    glare_sources: list[dict[str, float | int | None]] = []
     source_headers: list[str] = []
+
+    def _finite_or_none(value: float) -> float | None:
+        return value if math.isfinite(value) else None
 
     for line in lines:
         lower = line.lower()
@@ -993,7 +894,7 @@ def _parse_evalglare_output(stdout: str) -> dict[str, Any]:
             vals = [v.strip() for v in re.split(r"[,\s]+", val_part.strip()) if v.strip()]
             for key, raw_val in zip(keys, vals):
                 try:
-                    metrics[key.lower()] = float(raw_val)
+                    metrics[key.lower()] = _finite_or_none(float(raw_val))
                 except ValueError:
                     continue
             continue
@@ -1003,15 +904,15 @@ def _parse_evalglare_output(stdout: str) -> dict[str, Any]:
                 nums = [float(p) for p in parts]
             except ValueError:
                 continue
-            row: dict[str, float | int] = {"index": int(nums[0])}
+            row: dict[str, float | int | None] = {"index": int(nums[0])}
             if source_headers and len(source_headers) >= len(nums) - 1:
                 for hdr_name, num_val in zip(source_headers, nums[1:]):
-                    row[hdr_name] = num_val
+                    row[hdr_name] = _finite_or_none(num_val)
             else:
                 default_cols = ("x", "y", "z", "dirx", "diry", "dirz", "omega", "lum", "pos_idx")
                 for col_idx, num_val in enumerate(nums[1:]):
                     col_name = default_cols[col_idx] if col_idx < len(default_cols) else f"col_{col_idx + 1}"
-                    row[col_name] = num_val
+                    row[col_name] = _finite_or_none(num_val)
             glare_sources.append(row)
 
     ev_val = metrics.get("e_v")
@@ -1189,7 +1090,6 @@ def radiance_hdr_pcond(
         name=identifier,
         command=command,
         output_path=output_path,
-        output_subdir=output_subdir,
     )
 
 
@@ -1252,7 +1152,6 @@ def radiance_hdr_pfilt(
         name=identifier,
         command=command,
         output_path=output_path,
-        output_subdir=output_subdir,
     )
 
 
@@ -1311,7 +1210,6 @@ def radiance_hdr_pcomb(
         name=identifier,
         command=command,
         output_path=output_path,
-        output_subdir=output_subdir,
     )
 
 

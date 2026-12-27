@@ -16,8 +16,8 @@ from garden.paths import (
     slugify_name,
     to_posix_relative,
 )
-from garden.run_ledger import RunLedger, RunManager
-from ladybug_tools_mcp.contracts import make_report
+from garden.run_ledger import RunManager, _default_run_ledger
+from garden.contracts import make_report
 
 
 @dataclass(frozen=True)
@@ -125,14 +125,12 @@ _DOMAIN_SPECS: tuple[_DomainSpec, ...] = (
     ),
 )
 
-_SPECS_BY_DOMAIN = {spec.domain: spec for spec in _DOMAIN_SPECS}
 _SPECS_BY_ALIAS = {
     alias: spec for spec in _DOMAIN_SPECS for alias in spec.aliases
 }
 _SPECS_BY_TARGET_TYPE = {spec.target_type: spec for spec in _DOMAIN_SPECS}
 
 _ACTIVE_STATUSES = frozenset({"queued", "running"})
-_TERMINAL_STATUSES = frozenset({"completed", "failed", "blocked", "superseded", "cancelled"})
 
 
 @dataclass
@@ -168,13 +166,7 @@ def _fallback_manager(spec: _DomainSpec) -> RunManager:
         per_recipe_index=spec.per_recipe_index,
         slug_lookup=spec.slug_lookup,
         not_found_label=spec.domain,
-        ledger=RunLedger(
-            lock="file",
-            atomic=True,
-            recover_trailing_json=True,
-            empty_is_empty=True,
-            sort_by_created_at=True,
-        ),
+        ledger=_default_run_ledger(),
     )
 
 
@@ -389,7 +381,7 @@ def _resolve_run(
         if not isinstance(run_target, dict):
             raise ValueError("run_target must be a dictionary.")
         target_garden_id = run_target.get("garden_id")
-        if target_garden_id and target_garden_id != manifest.garden_id:
+        if target_garden_id != manifest.garden_id:
             raise ValueError("run_target belongs to a different Garden.")
         target_type = run_target.get("target_type")
         target_domain = run_target.get("domain")
@@ -434,7 +426,11 @@ def _resolve_run(
             raise ValueError(
                 f"Multiple {spec.domain} runs matched {target_run_id}; specify recipe."
             )
-        return matches[0]
+        match = matches[0]
+        match.manager.validate_binding(
+            manifest.garden_id, match.record, run_target={**run_target, "domain": spec.domain}, recipe=recipe
+        )
+        return match
 
     if not run_id:
         raise ValueError("Provide run_target or run_id.")
@@ -454,6 +450,7 @@ def _resolve_run(
                 f"Multiple {requested_spec.domain} runs matched {run_id} ({recipes}); "
                 "specify recipe or run_target."
             )
+        matches[0].manager.validate_binding(manifest.garden_id, matches[0].record, recipe=recipe)
         return matches[0]
 
     all_matches: list[_ResolvedRun] = []
@@ -476,6 +473,7 @@ def _resolve_run(
             f"Run id {run_id!r} matched multiple runs ({found}); "
             "pass run_target or domain (and recipe if needed)."
         )
+    all_matches[0].manager.validate_binding(manifest.garden_id, all_matches[0].record, recipe=recipe)
     return all_matches[0]
 
 
@@ -718,124 +716,54 @@ def cancel_run(
     current_status = _runtime_status(record)
     worker_pid = _read_worker_pid(garden_root_path, record)
 
-    if current_status == "cancelled":
-        summary_view = {
-            "garden_target": manifest.target(),
-            "target": target,
-            "run_target": target,
-            "domain": resolved.spec.domain,
-            "recipe": resolved_recipe,
-            "run_id": resolved.run_id,
-            "status": "cancelled",
-            "runtime_status": "cancelled",
-            "cancelled": False,
-            "already_cancelled": True,
-            "worker_pid": worker_pid,
-            "error": record.get("error"),
-        }
-        return {
-            "target": target,
-            "run_target": target,
-            "domain": resolved.spec.domain,
-            "recipe": resolved_recipe,
-            "run_id": resolved.run_id,
-            "cancelled": False,
-            "status": "cancelled",
-            "runtime_status": "cancelled",
-            "worker_pid": worker_pid,
-            "termination": None,
-            "summary_view": summary_view,
-            "report": make_report(
-                status="ok",
-                message=f"Run {resolved.run_id} was already cancelled.",
-            ),
-        }
-
-    if current_status in _TERMINAL_STATUSES:
-        summary_view = {
-            "garden_target": manifest.target(),
-            "target": target,
-            "run_target": target,
-            "domain": resolved.spec.domain,
-            "recipe": resolved_recipe,
-            "run_id": resolved.run_id,
-            "status": str(record.get("status") or current_status),
-            "runtime_status": current_status,
-            "cancelled": False,
-            "worker_pid": worker_pid,
-        }
-        return {
-            "target": target,
-            "run_target": target,
-            "domain": resolved.spec.domain,
-            "recipe": resolved_recipe,
-            "run_id": resolved.run_id,
-            "cancelled": False,
-            "status": str(record.get("status") or current_status),
-            "runtime_status": current_status,
-            "worker_pid": worker_pid,
-            "termination": None,
-            "summary_view": summary_view,
-            "report": make_report(
-                status="warning",
-                message=(
-                    f"Run {resolved.run_id} is already in terminal state "
-                    f"'{current_status}' and was not cancelled."
-                ),
-            ),
-        }
-
-    termination: dict[str, Any] | None = None
-    warnings: list[str] = []
-    if worker_pid is not None:
-        termination = terminate_pid(worker_pid)
-        if termination.get("error"):
-            warnings.append(str(termination["error"]))
+    termination = None
+    cancelled = False
+    report_status = "blocked"
+    already_cancelled = current_status == "cancelled"
+    if current_status not in _ACTIVE_STATUSES:
+        report_status = "ok" if already_cancelled else "warning"
+        message = f"Run {resolved.run_id} is already {current_status}."
+    elif worker_pid is None:
+        message = "No worker PID is available. Poll the run before retrying cancellation."
     else:
-        warnings.append(
-            "No worker_pid was recorded or found in worker.pid; marked ledger as cancelled."
-        )
-
-    record.update(resolved.manager.cancel_fields(reason))
-    if worker_pid is not None:
-        record["worker_pid"] = worker_pid
-    resolved.manager.upsert(
-        garden_root_path,
-        record,
-        recipe=resolved.recipe if resolved.spec.per_recipe_index else None,
-    )
-
-    summary_view = {
-        "garden_target": manifest.target(),
+        termination = terminate_pid(worker_pid)
+        message = termination.get("error") or termination.get("message") or "Worker termination was not confirmed."
+        index_recipe = resolved.recipe if resolved.spec.per_recipe_index else None
+        if termination.get("terminated"):
+            cancelled = resolved.manager.upsert(
+                garden_root_path,
+                {**record, **resolved.manager.cancel_fields(reason), "worker_pid": worker_pid},
+                recipe=index_recipe,
+            )
+            if cancelled:
+                report_status = "ok"
+                message = f"Cancelled {resolved.spec.domain} run {resolved.run_id}."
+            else:
+                message = "The run changed while stopping its worker. Check the latest status."
+        # A worker may have committed its own final status during termination.
+        record = resolved.manager.require(garden_root_path, resolved.run_id, recipe=index_recipe)
+        current_status = _runtime_status(record)
+    result = {
         "target": target,
         "run_target": target,
         "domain": resolved.spec.domain,
         "recipe": resolved_recipe,
         "run_id": resolved.run_id,
-        "status": "cancelled",
-        "runtime_status": "cancelled",
-        "cancelled": True,
+        "status": record.get("status") or current_status,
+        "runtime_status": current_status,
+        "cancelled": cancelled,
         "worker_pid": worker_pid,
         "termination": termination,
-        "error": record.get("error"),
     }
     return {
-        "target": target,
-        "run_target": target,
-        "domain": resolved.spec.domain,
-        "recipe": resolved_recipe,
-        "run_id": resolved.run_id,
-        "cancelled": True,
-        "status": "cancelled",
-        "runtime_status": "cancelled",
-        "worker_pid": worker_pid,
-        "termination": termination,
-        "summary_view": summary_view,
-        "report": make_report(
-            status="ok",
-            message=f"Cancelled {resolved.spec.domain} run {resolved.run_id}.",
-            warnings=warnings,
-        ),
+        **result,
+        "summary_view": {
+            **result,
+            "garden_target": manifest.target(),
+            "already_cancelled": already_cancelled,
+            "error": record.get("error"),
+        },
+        "report": make_report(status=report_status, message=message),
     }
 
 

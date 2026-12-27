@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
 import json
-import os
 from pathlib import Path
-from threading import Lock
 from typing import Any, Iterator
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from garden.manifest import atomic_write_bytes, garden_lock, utc_now_iso
+from garden.manifest import GardenManifest, atomic_write_bytes, garden_lock, utc_now_iso
 from garden.paths import slugify_name, windows_path_key
 
 
@@ -69,24 +66,24 @@ def serialized_run_start(function):
 
 
 class RunLedger:
-    """Persist ``{"runs": [...]}`` indexes with the ledger's required semantics."""
+    """Persist ``{"runs": [...]}`` indexes with file locking and atomic writes."""
 
     def __init__(
         self,
         *,
-        lock: str = "none",
-        atomic: bool = False,
-        recover_trailing_json: bool = False,
+        lock: str = "file",
+        atomic: bool = True,
+        recover_trailing_json: bool = True,
         empty_is_empty: bool = False,
         sort_by_created_at: bool = False,
         ensure_ascii: bool = False,
     ) -> None:
-        if lock not in {"none", "thread", "file"}:
-            raise ValueError("RunLedger lock must be 'none', 'thread', or 'file'.")
-        self._lock_mode = lock
-        self._thread_lock = Lock() if lock == "thread" else None
-        self._atomic = atomic
-        self._recover_trailing_json = recover_trailing_json
+        if lock != "file":
+            raise ValueError("RunLedger only supports lock='file'.")
+        if not atomic:
+            raise ValueError("RunLedger always writes atomically (atomic=True).")
+        if not recover_trailing_json:
+            raise ValueError("RunLedger always recovers trailing JSON (recover_trailing_json=True).")
         self._empty_is_empty = empty_is_empty
         self._sort_by_created_at = sort_by_created_at
         self._ensure_ascii = ensure_ascii
@@ -110,16 +107,20 @@ class RunLedger:
         with self._locked(path):
             self._write_unlocked(path, records)
 
-    def upsert(self, path: Path, record: dict[str, Any]) -> None:
-        """Replace a record with the same ``run_id`` and append the new value."""
+    def upsert(self, path: Path, record: dict[str, Any]) -> bool:
+        """Publish a record unless a late worker or cancellation lost the race."""
         with self._locked(path):
             existing = self._read_unlocked(path)
-            if any(
-                item.get("run_id") == record.get("run_id")
-                and item.get("status") == "superseded"
-                for item in existing
-            ):
-                return
+            previous = next((item for item in existing if item.get("run_id") == record.get("run_id")), None)
+            if previous is not None:
+                state = previous.get("runtime_status") or previous.get("status")
+                if state in {"superseded", "cancelled"}:
+                    return False
+                if record.get("status") == "cancelled" and (
+                    state not in {"running", "queued"}
+                    or previous.get("worker_pid") not in (None, record.get("worker_pid"))
+                ):
+                    return False
             records = [
                 item for item in existing if item.get("run_id") != record.get("run_id")
             ]
@@ -127,6 +128,7 @@ class RunLedger:
             if self._sort_by_created_at:
                 records.sort(key=lambda item: str(item.get("created_at", "")))
             self._write_unlocked(path, records)
+            return True
 
     def prepare_folder(
         self,
@@ -184,40 +186,16 @@ class RunLedger:
 
     @contextmanager
     def _locked(self, path: Path) -> Iterator[None]:
-        path = Path(path)
-        if self._lock_mode == "thread":
-            assert self._thread_lock is not None
-            with self._thread_lock:
-                yield
-            return
-        if self._lock_mode == "file":
-            path.parent.mkdir(parents=True, exist_ok=True)
-            lock_path = path.with_suffix(".lock")
-            with lock_path.open("a+b") as lock_file:
-                if os.name == "nt":
-                    import msvcrt
-
-                    lock_file.seek(0, os.SEEK_END)
-                    if lock_file.tell() == 0:
-                        lock_file.write(b"\0")
-                        lock_file.flush()
-                    lock_file.seek(0)
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-                    try:
-                        yield
-                    finally:
-                        lock_file.seek(0)
-                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                    try:
-                        yield
-                    finally:
-                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            return
-        yield
+        resolved = Path(path).expanduser().resolve()
+        lock_root = next(
+            (parent for parent in resolved.parents if (parent / "garden.json").is_file()),
+            None,
+        )
+        if lock_root is None:
+            lock_root = resolved.parent
+            lock_root.mkdir(parents=True, exist_ok=True)
+        with garden_lock(lock_root):
+            yield
 
     def _read_unlocked(self, path: Path) -> list[dict[str, Any]]:
         path = Path(path)
@@ -233,17 +211,13 @@ class RunLedger:
         payload = (
             json.dumps({"runs": records}, indent=2, ensure_ascii=self._ensure_ascii) + "\n"
         )
-        if self._atomic:
-            atomic_write_bytes(path, payload.encode("utf-8"))
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(payload, encoding="utf-8")
+        atomic_write_bytes(path, payload.encode("utf-8"))
 
     def _decode(self, raw: str) -> dict[str, Any]:
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            if not self._recover_trailing_json or exc.msg != "Extra data":
+            if exc.msg != "Extra data":
                 raise
             payload, _ = json.JSONDecoder().raw_decode(raw)
             if not isinstance(payload, dict):
@@ -291,7 +265,6 @@ def run_id_from_target_or_value(
     recipe: str | None = None,
     allowed_recipes: set[str] | None = None,
     missing_message: str = "Provide run_target or run_id.",
-    target_run_id_required: bool = True,
     slug_value: bool = False,
 ) -> str:
     """Resolve a run identifier while preserving each target family's checks."""
@@ -309,15 +282,9 @@ def run_id_from_target_or_value(
             raise ValueError(f"run_target must reference one of: {allowed}.")
         if recipe is not None and parsed.recipe != recipe:
             raise ValueError(f"run_target must reference recipe '{recipe}'.")
-        if target_run_id_required:
-            if not parsed.run_id:
-                raise ValueError("run_target requires run_id.")
-            return parsed.run_id
-        if parsed.run_id is None:
-            if isinstance(target, Mapping) and "run_id" not in target:
-                raise KeyError("run_id")
-            if isinstance(target, Mapping):
-                return str(target["run_id"])
+        if run_id is not None and parsed.run_id != run_id and not (slug_value and parsed.run_id == slugify_name(run_id)):
+            raise ValueError("run_id does not match run_target.run_id.")
+        if not parsed.run_id or not parsed.run_id.strip():
             raise ValueError("run_target requires run_id.")
         return parsed.run_id
     if run_id:
@@ -339,9 +306,6 @@ def project_run(
 
 def _default_run_ledger() -> RunLedger:
     return RunLedger(
-        lock="file",
-        atomic=True,
-        recover_trailing_json=True,
         empty_is_empty=True,
         sort_by_created_at=True,
     )
@@ -358,9 +322,7 @@ class RunManager:
     allowed_recipes: set[str] | None = None
     per_recipe_index: bool = False
     run_id_prefix: str | None = None
-    use_uuid_fallback: bool = False
     slug_lookup: bool = False
-    target_run_id_required: bool = True
     validate_target_domain: bool = True
     domain_message: str | None = None
     missing_message: str = "Provide run_target or run_id."
@@ -436,9 +398,9 @@ class RunManager:
         record: dict[str, Any],
         *,
         recipe: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Persist or update one run record in the ledger."""
-        self.ledger.upsert(self.index_path(garden_root, recipe=recipe), record)
+        return self.ledger.upsert(self.index_path(garden_root, recipe=recipe), record)
 
     def prepare_folder(
         self,
@@ -466,18 +428,17 @@ class RunManager:
         recipe: str | None = None,
         fallback: str | None = None,
     ) -> str:
-        """Slugify ``value`` or synthesize a deterministic unique run identifier."""
+        """Slugify ``value`` or generate a unique run identifier."""
+        if value:
+            return slugify_name(value)
         if fallback is None:
             tag = prefix or (
                 f"{self.run_id_prefix}_{recipe}"
                 if (self.run_id_prefix and recipe)
                 else (self.run_id_prefix or recipe or self.default_recipe)
             )
-            if self.use_uuid_fallback:
-                fallback = f"{tag}_{utc_now_iso()}_{uuid4().hex[:8]}"
-            else:
-                stamp = utc_now_iso().replace(":", "").replace("-", "").replace("Z", "").lower()
-                fallback = f"{tag}_{stamp}"
+            stamp = utc_now_iso().replace(":", "").replace("-", "").replace("Z", "").lower()
+            fallback = f"{tag}_{stamp}_{uuid4().hex[:12]}"
         return normalize_run_id(value, fallback)
 
     def make_target(
@@ -516,9 +477,57 @@ class RunManager:
             recipe=recipe,
             allowed_recipes=None if recipe is not None else self.allowed_recipes,
             missing_message=self.missing_message,
-            target_run_id_required=self.target_run_id_required,
             slug_value=self.slug_lookup,
         )
+
+    def validate_binding(
+        self,
+        garden_id: str,
+        record: dict[str, Any],
+        *,
+        run_target: dict[str, Any] | None = None,
+        recipe: str | None = None,
+    ) -> None:
+        """Check the supplied reference and the stored identity independently."""
+        stored = record.get("target") or {}
+        if run_target is not None and not run_target.get("garden_id"):
+            raise ValueError("run_target requires garden_id. Use run_id alone for a local lookup.")
+        for target in (run_target, stored):
+            if target is None:
+                continue
+            if not isinstance(target, dict):
+                raise ValueError("Invalid run target in the Garden ledger.")
+            if target.get("garden_id", garden_id) != garden_id:
+                raise ValueError("run_target belongs to a different Garden.")
+            if target.get("target_type", self.target_type) != self.target_type:
+                raise ValueError(f"run_target must be a {self.target_type} target.")
+            if target.get("domain", self.domain) != self.domain:
+                raise ValueError(f"run_target must reference {self.domain}.")
+            if target.get("run_id", record.get("run_id")) != record.get("run_id"):
+                raise ValueError("Stored run_id does not match the run target.")
+        recipes = {value for value in (
+            recipe, (run_target or {}).get("recipe"), stored.get("recipe"), record.get("recipe")
+        ) if value is not None}
+        if len(recipes) > 1:
+            raise ValueError("Requested recipe does not match the stored run.")
+
+    def resolve_record(
+        self,
+        garden_root: Path,
+        run_target: dict[str, Any] | None,
+        run_id: str | None,
+        *,
+        garden_id: str | None = None,
+        recipe: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Resolve a public run reference before inspecting outputs or reconciling a worker."""
+        owner = garden_id or GardenManifest.read(garden_root).garden_id
+        resolved = self.resolve_run_id(run_target, run_id, recipe=recipe)
+        if run_target is not None and run_target.get("garden_id") != owner:
+            raise ValueError("run_target belongs to a different Garden or lacks garden_id. Use run_id alone for a local lookup.")
+        record = self.require(garden_root, resolved, recipe=recipe)
+        self.validate_binding(owner, record, run_target=run_target, recipe=recipe)
+        return resolved, record
 
     def public_run(self, record: dict[str, Any]) -> dict[str, Any]:
         """Project one internal record onto its public summary fields."""

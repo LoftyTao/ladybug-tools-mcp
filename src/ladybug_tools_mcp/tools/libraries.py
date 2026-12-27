@@ -8,6 +8,7 @@ from typing import Annotated, Any, Callable, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import LOCAL_MODIFY, READ_ONLY
 from ladybug_tools_mcp.contracts import (
     LibraryObjectTargetRef,
     MutationResultModel,
@@ -285,6 +286,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Properties_Library",
+        annotations=LOCAL_MODIFY,
         description=(
             "Search, read, or save reusable Honeybee Energy or Honeybee Radiance objects "
             "in the Garden Properties Library (schedules, program types, loads, HVAC systems, "
@@ -438,6 +440,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="LB_Search_Standards_Library",
+        annotations=READ_ONLY,
         description=(
             "Search or inspect built-in Ladybug Tools standards catalogs across Energy (schedules, "
             "program types, materials, constructions, construction sets), Radiance (modifiers, "
@@ -458,7 +461,6 @@ def register(mcp: FastMCP) -> None:
             "standards",
             "therm",
         },
-        annotations={"readOnlyHint": True},
         timeout=20,
     )
     def search_standards_library(

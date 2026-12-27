@@ -26,7 +26,7 @@ from ladybug_vtk.display_polydata import DisplayMode, DisplayPolyData
 from ladybug_vtk.joined_polydata import JoinedPolyData
 from ladybug_vtk.writer import VTKWriters, write_to_file
 
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_report
 from garden.manifest import GardenManifest, utc_now_iso
 from garden.paths import slugify_name, to_posix_relative
 from garden.visualize.legend import (
@@ -678,28 +678,6 @@ def load_visualization_set(
     )
     VisualizationSet.from_dict(visualization_set)
     return visualization_set
-
-
-def _resolve_visualization_set_input(
-    *,
-    garden_root: str,
-    visualization_set: dict[str, Any] | None,
-    visualization_set_target: dict[str, Any] | None,
-) -> dict[str, Any]:
-    has_dict = visualization_set is not None
-    has_target = visualization_set_target is not None
-    if has_dict == has_target:
-        raise ValueError(
-            "Provide exactly one of visualization_set or visualization_set_target."
-        )
-    if has_dict:
-        if not isinstance(visualization_set, dict):
-            raise ValueError("visualization_set must be a dictionary.")
-        return _normalize_visualization_set_dict(visualization_set)
-    return load_visualization_set(
-        garden_root=garden_root,
-        visualization_set_target=visualization_set_target or {},
-    )
 
 
 def _resolve_visualization_set_and_obj(
@@ -1518,7 +1496,6 @@ _SDK_LEGEND_KEYS = {
     "properties_3d",
     "user_data",
 }
-_CATEGORIZED_KEYS = {"domain", "category_names", "continuous_colors"}
 
 
 def _normalize_position_2d(

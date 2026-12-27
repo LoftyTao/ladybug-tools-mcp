@@ -45,7 +45,7 @@ from garden.ironbug.store import (
     save_ironbug_system,
 )
 from garden.manifest import GardenManifest
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 
 _CN_QUERY_ALIASES: tuple[tuple[str, str], ...] = (
     ("冷水机组", "chiller"),

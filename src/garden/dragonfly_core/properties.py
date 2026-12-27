@@ -46,12 +46,16 @@ from garden.dragonfly_core.model_io import (
     resolve_model_target,
     save_dragonfly_model,
 )
-from garden.dragonfly_core.targets import normalize_dragonfly_object_target
+from garden.dragonfly_core.targets import (
+    is_dragonfly_model_target,
+    normalize_dragonfly_model_target,
+    normalize_dragonfly_object_target,
+)
 from garden.libraries.properties import (
     get_garden_properties_library_object,
     search_garden_properties_library_objects,
 )
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 
 
 _ENERGY_MODEL_LIST_FIELDS = (
@@ -354,9 +358,28 @@ def apply_dragonfly_energy_properties(
         )
 
     garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
-    model = load_dragonfly_model(garden_root_path, resolved_model_target)
-    if host_target is None or host_target.get("target_type") == "dragonfly_model":
+    if host_target is None:
+        manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
+        model = load_dragonfly_model(garden_root_path, resolved_model_target)
+        normalized_target = dict(resolved_model_target)
+        host_type = "model"
+        host = model
+    elif is_dragonfly_model_target(host_target):
+        normalized_host_model = normalize_dragonfly_model_target(host_target)
+        manifest, resolved_host_model = resolve_model_target(
+            garden_root_path,
+            normalized_host_model,
+        )
+        if model_target is not None:
+            _, resolved_explicit_model = resolve_model_target(
+                garden_root_path,
+                model_target,
+                manifest=manifest,
+            )
+            if resolved_explicit_model != resolved_host_model:
+                raise ValueError("host_target and model_target identify different Dragonfly models.")
+        resolved_model_target = resolved_host_model
+        model = load_dragonfly_model(garden_root_path, resolved_model_target)
         normalized_target = dict(resolved_model_target)
         host_type = "model"
         host = model
@@ -368,6 +391,13 @@ def apply_dragonfly_energy_properties(
                 "apply_dragonfly_energy_properties supports room2d, story, "
                 "building, context_shade, and model targets."
             )
+        manifest, resolved_model_target = resolve_model_target(
+            garden_root_path,
+            model_target,
+            object_targets=[normalized_target],
+            target_labels=["host_target"],
+        )
+        model = load_dragonfly_model(garden_root_path, resolved_model_target)
         host = _host_from_target(model, normalized_target)
 
     prog_obj = (
@@ -681,7 +711,12 @@ def apply_dragonfly_radiance_properties(
         )
 
     garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
+    manifest, resolved_model_target = resolve_model_target(
+        garden_root_path,
+        model_target,
+        object_targets=[normalized_target],
+        target_labels=["host_target"],
+    )
     model = load_dragonfly_model(garden_root_path, resolved_model_target)
     host = _host_from_target(model, normalized_target)
 

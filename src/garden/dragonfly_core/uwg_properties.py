@@ -11,19 +11,18 @@ from dragonfly_uwg.simulation.refsite import ReferenceEPWSite
 from dragonfly_uwg.simulation.vegetation import VegetationParameter
 from dragonfly_uwg.terrain import Terrain
 from dragonfly_uwg.traffic import TrafficParameter
-from ladybug_geometry.geometry2d import Point2D, Polygon2D
 
 from garden.dragonfly_core.model_io import (
     load_dragonfly_model,
-    normalize_dragonfly_model_target,
     resolve_model_target,
     save_dragonfly_model,
 )
 from garden.dragonfly_core.targets import (
     is_dragonfly_model_target,
+    normalize_dragonfly_model_target,
     normalize_dragonfly_object_target,
 )
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.contracts import make_persistence_receipt, make_report
 
 
 MODEL_UWG_FIELDS = (
@@ -237,7 +236,29 @@ def apply_dragonfly_uwg_properties(
 ) -> dict[str, Any]:
     """Apply narrow SDK-backed Dragonfly UWG properties to a model host."""
     garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
+    if is_dragonfly_model_target(host_target):
+        normalized_host_model = normalize_dragonfly_model_target(host_target)
+        manifest, resolved_host_model = resolve_model_target(
+            garden_root_path,
+            normalized_host_model,
+        )
+        if model_target is not None:
+            _, resolved_explicit = resolve_model_target(
+                garden_root_path,
+                model_target,
+                manifest=manifest,
+            )
+            if resolved_explicit != resolved_host_model:
+                raise ValueError("UWG model host target must match the loaded model_target.")
+        resolved_model_target = resolved_host_model
+    else:
+        normalized_host_obj = normalize_dragonfly_object_target(host_target)
+        manifest, resolved_model_target = resolve_model_target(
+            garden_root_path,
+            model_target,
+            object_targets=[normalized_host_obj],
+            target_labels=["host_target"],
+        )
     model = load_dragonfly_model(garden_root_path, resolved_model_target)
     host_type, host, normalized_target = _resolve_host(
         model,

@@ -16,16 +16,22 @@ from honeybee.typing import clean_string
 from ladybug_geometry.geometry3d.face import Face3D
 from ladybug_geometry.geometry3d.pointvector import Point3D
 
-from garden.dragonfly_core.model_io import save_dragonfly_model
 from garden.manifest import GardenManifest
-from garden.paths import to_posix_relative
-from garden.dragonfly_core.model_io import load_dragonfly_model, resolve_model_target
+from garden.paths import resolve_contained_path, validate_portable_file_name, windows_path_key
+from garden.dragonfly_core._schemas import validate_dragonfly_batch_item
+from garden.dragonfly_core.model_io import (
+    load_dragonfly_model,
+    load_target_model,
+    resolve_model_target,
+    save_changed_model,
+    save_dragonfly_model,
+)
 from garden.dragonfly_core.targets import (
     make_dragonfly_object_target,
     normalize_dragonfly_object_target,
-    object_summary,
 )
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
+from garden.targets import object_summary
+from garden.contracts import make_persistence_receipt, make_report
 
 DRAGONFLY_OBJECTS_DIR = Path("models") / "dragonfly" / "objects"
 
@@ -135,62 +141,38 @@ def create_dragonfly_model(
     }
 
 
-def _object_type_dir(object_type: str) -> str:
-    return object_type.replace("_", "")
+def draft_path(garden_root: Path, model_id: str, kind: str, identifier: str) -> str:
+    """Use the same canonical path for draft creation, assembly and removal."""
+    for value in (model_id, identifier):
+        validate_portable_file_name(value, label="Dragonfly draft identifier")
+    path = DRAGONFLY_OBJECTS_DIR / model_id / kind.replace("_", "") / f"{identifier}.json"
+    resolved = resolve_contained_path(garden_root, path, label="Dragonfly draft path")
+    if resolved != garden_root / path:
+        raise ValueError("Dragonfly draft path cannot alias another location.")
+    return path.as_posix()
 
 
-def _save_object_dict(
-    *,
-    garden_root: Path,
-    manifest: GardenManifest,
-    model_identifier: str,
-    object_type: str,
-    object_identifier: str,
-    object_dict: dict[str, Any],
-    parent: dict[str, str] | None = None,
-) -> tuple[dict[str, Any], str]:
-    object_dir = (
-        garden_root
-        / DRAGONFLY_OBJECTS_DIR
-        / model_identifier
-        / _object_type_dir(object_type)
+def _stage_draft(
+    root: Path, manifest: GardenManifest, model_id: str, kind: str,
+    data: dict[str, Any], writes: dict[str, bytes], parent: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    identifier = data["identifier"]
+    path = draft_path(root, model_id, kind, identifier)
+    writes[path] = (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+    return make_dragonfly_object_target(
+        garden_id=manifest.garden_id, model_identifier=model_id, object_type=kind,
+        object_identifier=identifier, parent=parent, path=path,
     )
-    object_dir.mkdir(parents=True, exist_ok=True)
-    object_path = object_dir / f"{object_identifier}.json"
-    object_path.write_text(
-        json.dumps(object_dict, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    persisted_path = to_posix_relative(object_path, garden_root)
-    target = make_dragonfly_object_target(
-        garden_id=manifest.garden_id,
-        model_identifier=model_identifier,
-        object_type=object_type,
-        object_identifier=object_identifier,
-        parent=parent,
-        path=persisted_path,
-    )
-    return target, persisted_path
 
 
 def _load_object_dict(garden_root: Path, target: dict[str, Any]) -> dict[str, Any]:
-    path_value = target.get("path")
-    if not path_value:
-        model_identifier = target.get("model_identifier")
-        object_type = target.get("object_type")
-        object_identifier = target.get("object_identifier")
-        if model_identifier and object_type and object_identifier:
-            path_value = (
-                DRAGONFLY_OBJECTS_DIR
-                / str(model_identifier)
-                / _object_type_dir(str(object_type))
-                / f"{object_identifier}.json"
-            ).as_posix()
-    if not path_value:
-        raise ValueError("Dragonfly draft object target must include a Garden path.")
-    object_path = garden_root / str(path_value)
-    return json.loads(object_path.read_text(encoding="utf-8"))
+    path = draft_path(garden_root, target["model_identifier"], target["object_type"], target["object_identifier"])
+    if "path" in target and resolve_contained_path(garden_root, target["path"]) != garden_root / path:
+        raise ValueError("Dragonfly draft path does not match its model and object identifiers.")
+    data = json.loads((garden_root / path).read_text(encoding="utf-8"))
+    if data.get("identifier") != target["object_identifier"]:
+        raise ValueError("Dragonfly draft file contains a different object.")
+    return data
 
 
 def _target_from_response(value: dict[str, Any], expected_type: str) -> dict[str, Any]:
@@ -203,39 +185,6 @@ def _target_from_response(value: dict[str, Any], expected_type: str) -> dict[str
         if isinstance(candidate, dict):
             return candidate
     return value
-
-
-def _load_target_model(
-    garden_root: str,
-    model_target: dict[str, Any] | None,
-) -> tuple[Path, GardenManifest, dict[str, Any], Model]:
-    garden_root_path = _garden_root(garden_root)
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
-    model = load_dragonfly_model(garden_root_path, resolved_model_target)
-    return garden_root_path, manifest, resolved_model_target, model
-
-
-def _save_changed_model(
-    garden_root: Path,
-    manifest: GardenManifest,
-    model_target: dict[str, Any],
-    model: Model,
-) -> tuple[dict[str, Any], str]:
-    return save_dragonfly_model(
-        garden_root,
-        manifest,
-        model,
-        name=str(model_target["model_identifier"]),
-        set_base=manifest.base_dragonfly_model == model_target,
-    )
-
-
-def _one_by_identifier(objects: list[Any], identifier: str, object_type: str) -> Any:
-    if len(objects) == 1:
-        return objects[0]
-    if not objects:
-        raise ValueError(f"Dragonfly {object_type} not found: {identifier}.")
-    raise ValueError(f"Dragonfly {object_type} identifier is ambiguous: {identifier}.")
 
 
 def _model_object_identifiers(model: Model) -> set[tuple[str, str]]:
@@ -310,15 +259,112 @@ def _created_object_response(
     return response
 
 
+def create_dragonfly_objects(
+    *, garden_root: str, object_type: str, items: list[dict[str, Any]],
+    model_target: dict[str, Any] | None = None, return_object_dict: bool = True,
+) -> dict[str, Any]:
+    """Validate, construct and serialize a complete batch before committing one revision."""
+    if not items:
+        raise ValueError("items must contain at least one object definition.")
+    root = _garden_root(garden_root)
+    manifest = GardenManifest.read(root)
+    selected = None
+    if model_target is not None:
+        _, selected = resolve_model_target(root, model_target, manifest=manifest)
+    identifiers: set[str] = set()
+    objects = []
+    for index, raw in enumerate(items):
+        try:
+            item = validate_dragonfly_batch_item(object_type, raw)
+            requested = item.pop("model_target", None)
+            if requested is not None:
+                _, owner = resolve_model_target(root, requested, manifest=manifest)
+                if selected is not None and owner != selected:
+                    raise ValueError("One batch cannot span different Dragonfly models.")
+                selected = owner
+            obj = _make_room2d(**item) if object_type == "room2d" else _make_context_shade(**item)
+            key = windows_path_key(obj.identifier)
+            if key in identifiers:
+                raise ValueError(f"Duplicate Dragonfly {object_type} identifier {obj.identifier!r}.")
+            identifiers.add(key)
+            objects.append(obj)
+        except (ValueError, TypeError, IndexError, AssertionError) as exc:
+            raise ValueError(f"items[{index}]: {exc}") from exc
+
+    if selected is None:
+        _, selected = resolve_model_target(root, manifest=manifest)
+    model_id = selected["model_identifier"]
+    data = [obj.to_dict() for obj in objects]
+    changed_base = False
+    if object_type == "room2d":
+        writes: dict[str, bytes] = {}
+        targets = [_stage_draft(root, manifest, model_id, object_type, item, writes) for item in data]
+        persisted_path = targets[0]["path"] if len(targets) == 1 else str(Path(targets[0]["path"]).parent.as_posix())
+        manifest.write(root, staged_writes=writes)
+    else:
+        model = load_dragonfly_model(root, selected)
+        _ensure_unique_model_objects(model, [(object_type, obj.identifier) for obj in objects])
+        changed_base = manifest.base_dragonfly_model == selected
+        targets = [
+            make_dragonfly_object_target(
+                garden_id=manifest.garden_id, model_identifier=model_id,
+                object_type=object_type, object_identifier=obj.identifier,
+            ) for obj in objects
+        ]
+        for obj in objects:
+            model.add_context_shade(obj)
+        selected, persisted_path = save_changed_model(root, manifest, selected, model)
+
+    results = []
+    for target, item in zip(targets, data, strict=True):
+        created = _created_object_response(
+            object_dict=item, target=target, garden_id=manifest.garden_id, model_target=selected,
+            persisted_path=target.get("path", persisted_path), operation=f"create_dragonfly_{object_type}",
+            message=f"Created Dragonfly {item['type']}: {item['identifier']}",
+            include_object_dict=return_object_dict, base_dragonfly_model_changed=changed_base,
+        )
+        if object_type == "context_shade":
+            created["summary_view"]["face_count"] = len(item["geometry"])
+        results.append(created)
+    return {
+        "results": results, "targets": targets, "model_target": selected,
+        "summary_view": {"object_type": object_type, "created_count": len(results), "targets": targets},
+        "persistence_receipt": _save_receipt(
+            garden_id=manifest.garden_id, model_target=selected, persisted_path=persisted_path,
+            operation="create_dragonfly_objects", base_dragonfly_model_changed=changed_base,
+            change_details={"created_count": len(results), "object_type": object_type},
+        ),
+        "report": make_report("ok", f"Created {len(results)} Dragonfly {object_type} objects."),
+    }
+
+
 def create_dragonfly_room2d(
+    *, garden_root: str, identifier: str, model_target: dict[str, Any] | None = None, **fields: Any,
+) -> dict[str, Any]:
+    """Create a single Room2D draft with the same validation as batch creation."""
+    return create_dragonfly_objects(
+        garden_root=garden_root, model_target=model_target, object_type="room2d",
+        items=[{"identifier": identifier, **fields}],
+    )["results"][0]
+
+
+def create_dragonfly_context_shade(
+    *, garden_root: str, identifier: str, model_target: dict[str, Any] | None = None, **fields: Any,
+) -> dict[str, Any]:
+    """Add a single ContextShade to the selected model."""
+    return create_dragonfly_objects(
+        garden_root=garden_root, model_target=model_target, object_type="context_shade",
+        items=[{"identifier": identifier, **fields}],
+    )["results"][0]
+
+
+def _make_room2d(
     *,
-    garden_root: str,
     identifier: str,
     display_name: str | None = None,
     floor_height: float | None = None,
     vertices: Any = None,
     floor_to_ceiling_height: float | None = None,
-    model_target: dict[str, Any] | None = None,
     is_ground_contact: bool = False,
     is_top_exposed: bool = False,
     x_dim: float | None = None,
@@ -328,12 +374,7 @@ def create_dragonfly_room2d(
     story_number: int | None = None,
     ceiling_plenum_depth: float | None = None,
     floor_plenum_depth: float | None = None,
-) -> dict[str, Any]:
-    """Create a Dragonfly Room2D draft object inside a Garden."""
-    garden_root_path, manifest, resolved_model_target, _model = _load_target_model(
-        garden_root,
-        model_target,
-    )
+) -> Room2D:
     if vertices is None:
         if x_dim is None or y_dim is None:
             raise ValueError(
@@ -369,24 +410,7 @@ def create_dragonfly_room2d(
         room.floor_plenum_depth = float(floor_plenum_depth)
     if display_name:
         room.display_name = display_name
-    object_dict = room.to_dict()
-    target, persisted_path = _save_object_dict(
-        garden_root=garden_root_path,
-        manifest=manifest,
-        model_identifier=str(resolved_model_target["model_identifier"]),
-        object_type="room2d",
-        object_identifier=resolved_identifier,
-        object_dict=object_dict,
-    )
-    return _created_object_response(
-        object_dict=object_dict,
-        target=target,
-        garden_id=manifest.garden_id,
-        model_target=resolved_model_target,
-        persisted_path=persisted_path,
-        operation="create_dragonfly_room2d",
-        message=f"Created Dragonfly Room2D: {resolved_identifier}",
-    )
+    return room
 
 
 def _face3d_from_points(points: list[list[float]]) -> Face3D:
@@ -444,13 +468,11 @@ def _normalize_room2d_vertices(vertices: Any) -> Any:
     return normalized
 
 
-def create_dragonfly_context_shade(
+def _make_context_shade(
     *,
-    garden_root: str,
     identifier: str,
     geometry: Any = None,
     vertices: Any = None,
-    model_target: dict[str, Any] | None = None,
     is_detached: bool = True,
     x_dim: float | None = None,
     y_dim: float | None = None,
@@ -461,14 +483,8 @@ def create_dragonfly_context_shade(
     is_vegetation: bool | None = None,
     cen_pt: list[float] | None = None,
     radius: float | None = None,
-) -> dict[str, Any]:
-    """Create a Dragonfly ContextShade and persist it into the model."""
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
-        garden_root,
-        model_target,
-    )
+) -> ContextShade:
     resolved_identifier = _clean_dragonfly_identifier(identifier)
-    _ensure_unique_model_objects(model, [("context_shade", resolved_identifier)])
     raw_geometry = geometry
     if raw_geometry is None and x_dim is not None and y_dim is not None and height is not None:
         raw_geometry = _context_shade_box_faces(
@@ -517,32 +533,7 @@ def create_dragonfly_context_shade(
         uwg = getattr(getattr(shade, "properties", None), "uwg", None)
         if uwg is not None and hasattr(uwg, "is_vegetation"):
             uwg.is_vegetation = bool(is_vegetation)
-    base_dragonfly_model_changed = manifest.base_dragonfly_model == resolved_model_target
-    model.add_context_shade(shade)
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root_path,
-        manifest,
-        resolved_model_target,
-        model,
-    )
-    target = make_dragonfly_object_target(
-        garden_id=manifest.garden_id,
-        model_identifier=str(updated_model_target["model_identifier"]),
-        object_type="context_shade",
-        object_identifier=resolved_identifier,
-    )
-    response = _created_object_response(
-        object_dict=shade.to_dict(),
-        target=target,
-        garden_id=manifest.garden_id,
-        model_target=updated_model_target,
-        persisted_path=persisted_path,
-        operation="create_dragonfly_context_shade",
-        message=f"Created Dragonfly ContextShade: {resolved_identifier}",
-        base_dragonfly_model_changed=base_dragonfly_model_changed,
-    )
-    response["summary_view"]["face_count"] = len(faces)
-    return response
+    return shade
 
 
 def _context_shade_box_faces(
@@ -634,10 +625,6 @@ def create_dragonfly_story(
     display_name: str | None = None,
 ) -> dict[str, Any]:
     """Create a Dragonfly Story draft object from Room2D targets."""
-    garden_root_path, manifest, resolved_model_target, _model = _load_target_model(
-        garden_root,
-        model_target,
-    )
     resolved_identifier = (
         _clean_dragonfly_identifier(identifier)
         if identifier is not None
@@ -662,6 +649,10 @@ def create_dragonfly_story(
         )
         for target in room2d_targets
     ]
+    garden_root_path = _garden_root(garden_root)
+    manifest, resolved_model_target = resolve_model_target(
+        garden_root_path, model_target, object_targets=room_targets,
+    )
     rooms = [
         Room2D.from_dict(_load_object_dict(garden_root_path, target))
         for target in room_targets
@@ -681,15 +672,12 @@ def create_dragonfly_story(
         story.display_name = display_name
     object_dict = story.to_dict()
     parent = {"room2d_identifiers": ",".join(room.identifier for room in rooms)}
-    target, persisted_path = _save_object_dict(
-        garden_root=garden_root_path,
-        manifest=manifest,
-        model_identifier=str(resolved_model_target["model_identifier"]),
-        object_type="story",
-        object_identifier=resolved_identifier,
-        object_dict=object_dict,
-        parent=parent,
+    writes: dict[str, bytes] = {}
+    target = _stage_draft(
+        garden_root_path, manifest, resolved_model_target["model_identifier"], "story", object_dict, writes, parent,
     )
+    persisted_path = target["path"]
+    manifest.write(garden_root_path, staged_writes=writes)
     return _created_object_response(
         object_dict=object_dict,
         target=target,
@@ -782,10 +770,6 @@ def create_dragonfly_building(
             "create_dragonfly_building requires story_targets. Pass the "
             "story_target values returned by create_dragonfly_story."
         )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
-        garden_root,
-        model_target,
-    )
     normalized_story_targets = [
         normalize_dragonfly_object_target(
             _target_from_response(target, "story"),
@@ -793,6 +777,9 @@ def create_dragonfly_building(
         )
         for target in story_targets
     ]
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
+        garden_root, model_target, object_targets=normalized_story_targets,
+    )
     stories = [
         Story.from_dict(_load_object_dict(garden_root_path, target))
         for target in normalized_story_targets
@@ -826,7 +813,7 @@ def create_dragonfly_building(
     _ensure_unique_model_objects(model, objects_to_add)
     base_dragonfly_model_changed = manifest.base_dragonfly_model == resolved_model_target
     model.add_building(building)
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -887,7 +874,7 @@ def create_dragonfly_building_from_footprint(
         raise ValueError(
             "create_dragonfly_building_from_footprint requires floor_to_floor_heights."
         )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
     )
@@ -918,7 +905,7 @@ def create_dragonfly_building_from_footprint(
     _ensure_unique_model_objects(model, objects_to_add)
     base_dragonfly_model_changed = manifest.base_dragonfly_model == resolved_model_target
     model.add_building(building)
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,
@@ -977,7 +964,7 @@ def create_dragonfly_building_from_all_story_geometry(
         raise ValueError(
             "create_dragonfly_building_from_all_story_geometry requires floor_to_floor_heights."
         )
-    garden_root_path, manifest, resolved_model_target, model = _load_target_model(
+    garden_root_path, manifest, resolved_model_target, model = load_target_model(
         garden_root,
         model_target,
     )
@@ -1011,7 +998,7 @@ def create_dragonfly_building_from_all_story_geometry(
     _ensure_unique_model_objects(model, objects_to_add)
     base_dragonfly_model_changed = manifest.base_dragonfly_model == resolved_model_target
     model.add_building(building)
-    updated_model_target, persisted_path = _save_changed_model(
+    updated_model_target, persisted_path = save_changed_model(
         garden_root_path,
         manifest,
         resolved_model_target,

@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import LOCAL_MODIFY, LOCAL_WRITE, READ_ONLY
 from ladybug_tools_mcp.contracts import (
     ArtifactTargetRef,
     BuildingModelTargetRef,
@@ -35,6 +36,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Create_Model",
+        annotations=LOCAL_WRITE,
         description=(
             "Create a new Honeybee Model or import a Garden-local model file "
             "(.hbjson, .osm, .idf, .gbxml, .inp, .hbpkl, .stl) and register it in the Garden."
@@ -225,6 +227,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Create_Objects",
+        annotations=LOCAL_WRITE,
         description=(
             "Create one or a batch of Honeybee Rooms, orphaned Faces, or Doors in one Garden save. "
             "Pass single-object kwargs (identifier) or batch items=[{...}, ...]. Use postprocess_strategy='none' "
@@ -401,6 +404,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Create_Apertures",
+        annotations=LOCAL_WRITE,
         description="Create Honeybee Apertures on host Face targets via parameters (ratio or width/height), skylight_ratio, guide_surface, or geometry (single or batch).",
         tags={
             "aperture",
@@ -632,6 +636,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Create_Shades",
+        annotations=LOCAL_WRITE,
         description="Create orphaned or hosted Honeybee Shades via geometry or parametric louvers/extruded borders (single or batch).",
         tags={
             "aperture",
@@ -780,6 +785,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Edit_Model",
+        annotations=LOCAL_MODIFY,
         description=(
             "Edit a Honeybee Model's metadata, units, tolerances, ElectricLoadCenter, object additions/removals, "
             "or Radiance SensorGrid/View attachments."
@@ -960,6 +966,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Edit_Objects",
+        annotations=LOCAL_MODIFY,
         description=(
             "Edit one or multiple Honeybee Rooms, Faces, Apertures, Doors, or Shades in one save. "
             "Select via target, targets=[...], or room_identifiers=[...]."
@@ -1240,6 +1247,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Transform_Objects",
+        annotations=LOCAL_MODIFY,
         description="Move, rotate, scale, or mirror one or a batch of Honeybee Model or object targets in one atomic save.",
         tags={
             "batch",
@@ -1342,6 +1350,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Remove_Objects",
+        annotations=LOCAL_MODIFY,
         description="Remove one or more Honeybee Rooms, orphaned Faces, Apertures, Doors, or Shades in one atomic save.",
         tags={
             "aperture",
@@ -1398,6 +1407,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Relate_Model",
+        annotations=LOCAL_MODIFY,
         description="Solve Honeybee room adjacencies, Surface boundary conditions, optional intersection, coplanar merge, and AirBoundary/adiabatic settings. Use explicit_relate_full only for explicit cleanup/mismatch repair.", 
         tags={
             "adjacency",
@@ -1522,6 +1532,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Search_Model_Objects",
+        annotations=READ_ONLY,
         description=(
             "Search Honeybee Rooms, Faces, Apertures, Doors, and Shades by object_type, identifier, "
             "query, room_identifier, face_identifier, face_type, boundary_condition, orientation, "
@@ -1543,7 +1554,6 @@ def register(mcp: FastMCP) -> None:
             "wall",
             "window",
         },
-        annotations={"readOnlyHint": True},
         timeout=20,
     )
     def search_honeybee_model_objects(
@@ -1693,9 +1703,9 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Get_Model_Summary",
+        annotations=READ_ONLY,
         description="Return a read-only summary of a Honeybee Model (counts, areas, WWR, stories/zones, Energy/Radiance coverage).",
         tags={"energy", "honeybee", "model", "radiance", "summary", "wwr"},
-        annotations={"readOnlyHint": True},
         timeout=20,
     )
     def get_honeybee_model_summary(
@@ -1720,6 +1730,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Validate_Model",
+        annotations=READ_ONLY,
         description=(
             "Validate an existing Honeybee model in a Garden using Honeybee Model.check_all "
             "(read-only). Returns is_valid/valid, issues, summary_view, and report."
@@ -1733,7 +1744,6 @@ def register(mcp: FastMCP) -> None:
             "validate",
             "validation-report",
         },
-        annotations={"readOnlyHint": True},
         timeout=30,
     )
     def validate_honeybee_model(
@@ -1758,6 +1768,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="HB_Repair_Model",
+        annotations=LOCAL_MODIFY,
         description="Repair, clean, merge (add_model), or compare (comparison_report) Honeybee models in a Garden.",
         tags={
             "cleanup",

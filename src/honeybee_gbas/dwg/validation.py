@@ -997,18 +997,6 @@ def inspect_quality(manifest, readback):
     return {"scope": "Independently decoded native opening support, reciprocal wall references, physical wall spans, projected CAD wall axes and explicit top-profile compatibility", "status": "offline_structural_checks_passed" if not issues else "offline_structural_review_required", "passed": not issues, "opening_bindings_passed": all(row["passed"] for row in bindings) and len(bindings) == len(manifest["openings"]), "opening_base_projection_passed": not projection_reviews, "same_storey_wall_uniqueness_passed": all(row["scope"] == "cross_storey" for row in pairs), "cross_storey_wall_uniqueness_passed": all(row["scope"] == "same_storey" for row in pairs), "native_plan_wall_uniqueness_passed": not plan_pairs, "native_profile_corner_independence_passed": not corners, "native_profile_baseline_bounds_passed": not bounds, "opening_bindings": bindings, "opening_base_projection_reviews": projection_reviews, "overlapping_wall_spans": pairs, "projected_wall_axis_conflicts": plan_pairs, "profile_corner_dependencies": corners, "profile_baseline_reviews": bounds, "issues": issues, "besi_ZQJC": "dedicated_host_pending", "besi_CDJC": "dedicated_host_pending"}
 
 
-def compare_host_bindings(manifest, report):
-    observed = {row["handle"].upper(): row for row in report.get("opening_bindings", [])}
-    records = []
-    for source in manifest["openings"]:
-        row = observed.get(format(source["handle"], "X"), {})
-        passed = row.get("host_handle", "").upper() == format(source["wall"], "X") and row.get("host_class") in {"SWR_WALL", "SWR_SLAB"}
-        if row.get("host_class") == "SWR_WALL":
-            passed = passed and row.get("reciprocal") is True and row.get("wall_thickness_mm", 0) > 0
-        records.append({"handle": source["handle"], "wall": source["wall"], "passed": bool(passed)})
-    return {"scope": "Live native TDbOpening wall IDs, TDbWall opening lists and resolved wall thickness", "passed": report.get("status") == "completed" and report.get("identity_passed", True) is True and all(row["passed"] for row in records), "records": records}
-
-
 def inspect_skylight_properties(model, manifest, readback):
     from .skylights import THERMAL_LAYER, inspect_definitions
 

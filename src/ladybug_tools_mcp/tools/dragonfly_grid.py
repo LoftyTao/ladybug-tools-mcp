@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION, LOCAL_WRITE
 from ladybug_tools_mcp.contracts import (
     ArtifactTargetRef,
     GardenTargetRef,
@@ -41,6 +42,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Grid_Create_Object",
+        annotations=LOCAL_WRITE,
         description=(
             "Create and persist a Dragonfly Electric Grid object by kind: substation, "
             "transformer, electrical_connector, electrical_network, road_network, "
@@ -152,9 +154,15 @@ def register(mcp: FastMCP) -> None:
             Field(description="Wire GMR (mm) for kind='wire'.", gt=0),
         ] = 3.9,
         resistance: Annotated[
-            float,
-            Field(description="Resistance (Ohm/km or per-unit) for wire or transformer_properties.", gt=0),
-        ] = 0.3937,
+            float | None,
+            Field(
+                description=(
+                    "Resistance for wire (Ohm/km, default 0.3937) or "
+                    "transformer_properties (per-unit, default 0.1)."
+                ),
+                gt=0,
+            ),
+        ] = None,
         diameter: Annotated[
             float,
             Field(description="Wire diameter (mm) for kind='wire'.", gt=0),
@@ -362,7 +370,7 @@ def register(mcp: FastMCP) -> None:
                     identifier=identifier,
                     ampacity=ampacity,
                     geometrical_mean_radius=geometrical_mean_radius,
-                    resistance=resistance,
+                    resistance=0.3937 if resistance is None else resistance,
                     diameter=diameter,
                     voltage_level=voltage_level,
                     wire_type=wire_type,
@@ -400,7 +408,7 @@ def register(mcp: FastMCP) -> None:
                     garden_root=garden_root,
                     identifier=identifier,
                     kva=kva,
-                    resistance=0.1 if resistance == 0.3937 else resistance,
+                    resistance=0.1 if resistance is None else resistance,
                     reactance=reactance,
                     phase_count=phase_count or 3,
                     high_voltage=high_voltage,
@@ -441,6 +449,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Grid_Start_Simulation",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Start or block a Dragonfly Electric Grid OpenDSS, REopt, or RNM run from "
             "feature GeoJSON and scenario CSV targets. Writes a Garden run ledger with "
@@ -576,6 +585,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="DF_Grid_Results",
+        annotations=LOCAL_WRITE,
         description=(
             "Read OpenDSS CSV results or build VisualizationSet handoffs for Grid "
             "networks and results: action='read_opendss_result', 'network_to_vis_set', "

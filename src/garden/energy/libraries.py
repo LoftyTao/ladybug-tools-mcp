@@ -31,7 +31,7 @@ from honeybee_energy.lib.scheduletypelimits import (
     schedule_type_limit_by_identifier,
 )
 
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 
 
 @dataclass(frozen=True)

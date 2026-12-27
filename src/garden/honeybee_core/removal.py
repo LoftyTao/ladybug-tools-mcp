@@ -13,8 +13,8 @@ from honeybee.model import Model
 from honeybee.room import Room
 from honeybee.shade import Shade
 
-from ladybug_tools_mcp.contracts import make_persistence_receipt, make_report
-from garden.honeybee_core.locate import find_object
+from garden.contracts import make_persistence_receipt, make_report
+from garden.honeybee_core.locate import HoneybeeModelObjectIndex, find_object
 from garden.honeybee_core.model_io import (
     load_honeybee_model,
     resolve_model_target,
@@ -282,7 +282,12 @@ def remove_honeybee_room(
         raise ValueError("remove_honeybee_room requires a room target.")
 
     garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
+    manifest, model_target = resolve_model_target(
+        garden_root,
+        model_target,
+        object_targets=[target],
+        target_labels=["target"],
+    )
     model = load_honeybee_model(garden_root, model_target)
 
     room = find_object(model, target)
@@ -336,7 +341,12 @@ def remove_honeybee_face(
         )
 
     garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
+    manifest, model_target = resolve_model_target(
+        garden_root,
+        model_target,
+        object_targets=[target],
+        target_labels=["target"],
+    )
     model = load_honeybee_model(garden_root, model_target)
 
     face = find_object(model, target)
@@ -384,7 +394,12 @@ def remove_honeybee_aperture(
         raise ValueError("remove_honeybee_aperture requires an aperture target.")
 
     garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
+    manifest, model_target = resolve_model_target(
+        garden_root,
+        model_target,
+        object_targets=[target],
+        target_labels=["target"],
+    )
     model = load_honeybee_model(garden_root, model_target)
 
     aperture = find_object(model, target)
@@ -435,7 +450,12 @@ def remove_honeybee_door(
         raise ValueError("remove_honeybee_door requires a door target.")
 
     garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
+    manifest, model_target = resolve_model_target(
+        garden_root,
+        model_target,
+        object_targets=[target],
+        target_labels=["target"],
+    )
     model = load_honeybee_model(garden_root, model_target)
 
     door = find_object(model, target)
@@ -486,7 +506,12 @@ def remove_honeybee_shade(
         raise ValueError("remove_honeybee_shade requires a shade target.")
 
     garden_root = Path(garden_root).expanduser().resolve()
-    manifest, model_target = resolve_model_target(garden_root, model_target)
+    manifest, model_target = resolve_model_target(
+        garden_root,
+        model_target,
+        object_targets=[target],
+        target_labels=["target"],
+    )
     model = load_honeybee_model(garden_root, model_target)
 
     shade = find_object(model, target)
@@ -561,14 +586,8 @@ def remove_honeybee_objects(
         raise ValueError("targets must be a non-empty list of Honeybee object targets.")
 
     garden_root_path = Path(garden_root).expanduser().resolve()
-    manifest, resolved_model_target = resolve_model_target(
-        garden_root_path,
-        model_target,
-    )
-    expected_model_id = str(resolved_model_target["model_identifier"])
-
-    normalized_targets: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str]] = set()
+    raw_normalized_targets: list[dict[str, Any]] = []
+    raw_target_labels: list[str] = []
     for index, raw_target in enumerate(targets):
         try:
             norm = normalize_honeybee_object_target(raw_target)
@@ -582,18 +601,26 @@ def remove_honeybee_objects(
                 f"targets[{index}] has unsupported object_type {obj_type!r}. "
                 "Supported types: room, face, aperture, door, shade."
             )
-        if norm.get("garden_id") != manifest.garden_id:
-            raise ValueError(f"targets[{index}] belongs to a different Garden.")
-        if norm.get("model_identifier") != expected_model_id:
-            raise ValueError(
-                f"targets[{index}] belongs to Honeybee model "
-                f"{norm.get('model_identifier')!r}, expected {expected_model_id!r}."
-            )
         if obj_type == "face" and norm.get("parent", {}).get("room_identifier"):
             raise ValueError(
                 f"targets[{index}] is a room-hosted Face; room-hosted faces cannot "
                 "be removed because doing so would break the Room closed solid."
             )
+        raw_normalized_targets.append(norm)
+        raw_target_labels.append(f"targets[{index}]")
+
+    manifest, resolved_model_target = resolve_model_target(
+        garden_root_path,
+        model_target,
+        object_targets=raw_normalized_targets,
+        target_labels=raw_target_labels,
+    )
+    expected_model_id = str(resolved_model_target["model_identifier"])
+
+    normalized_targets: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for norm in raw_normalized_targets:
+        obj_type = str(norm.get("object_type"))
         key = (obj_type, str(norm["object_identifier"]))
         if key in seen_keys:
             continue
@@ -601,6 +628,7 @@ def remove_honeybee_objects(
         normalized_targets.append(norm)
 
     model = load_honeybee_model(garden_root_path, resolved_model_target)
+    model_index = HoneybeeModelObjectIndex(model)
     expected_classes = {
         "room": Room,
         "face": Face,
@@ -609,7 +637,7 @@ def remove_honeybee_objects(
         "shade": Shade,
     }
     for index, norm in enumerate(normalized_targets):
-        found = find_object(model, norm)
+        found = find_object(model, norm, index=model_index)
         expected_cls = expected_classes[norm["object_type"]]
         if not isinstance(found, expected_cls):
             raise ValueError(

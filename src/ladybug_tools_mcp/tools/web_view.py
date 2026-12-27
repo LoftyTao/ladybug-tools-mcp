@@ -9,6 +9,7 @@ from fastmcp import FastMCP
 from pydantic import Field
 
 from garden.manifest import GardenManifest
+from ladybug_tools_mcp.effects import EXTERNAL_ACTION, LOCAL_MODIFY, LOCAL_WRITE
 from ladybug_tools_mcp.contracts import (
     ArtifactResultModel,
     BuildingModelTargetRef,
@@ -98,6 +99,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Web_View_Start_Mode",
+        annotations=EXTERNAL_ACTION,
         description=(
             "Start the Garden-local Rune 3D viewer coordination session and optionally launch "
             "the native lbt-rune-viewer desktop window. Automatically seeds tmp/web_view/present.json "
@@ -265,6 +267,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Web_View_Stop_Mode",
+        annotations=LOCAL_MODIFY,
         description=(
             "Stop Garden Rune Web View Mode by marking the local preview session inactive and "
             "stopping any tracked lbt-rune-viewer window process and browser HTTP server."
@@ -302,6 +305,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Web_View_Present",
+        annotations=LOCAL_MODIFY,
         description=(
             "Direct the 3D viewer by atomically updating tmp/web_view/present.json with a "
             "monotonic revision: set view_type, model_target, color_by, highlight_targets, "
@@ -416,6 +420,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Web_View_Get_Context",
+        annotations=LOCAL_MODIFY,
         description=(
             "Read user spatial interaction context from tmp/web_view/interaction_state.json, "
             "returning selected BuildingObjectTargetRef targets, spatial annotations, viewport state, "
@@ -467,6 +472,7 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool(
         name="GD_Web_View_Capture",
+        annotations=LOCAL_WRITE,
         description=(
             "Capture a visual verification PNG under tmp/web_view/captures/ by trying the live "
             "Rune viewer capture handshake first, headless lbt-rune-viewer --snap second, and "

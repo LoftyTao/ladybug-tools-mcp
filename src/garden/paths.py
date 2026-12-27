@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import tempfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable
 
@@ -26,6 +28,33 @@ _WINDOWS_RESERVED_FILENAME_STEMS = frozenset(
         *(f"LPT{index}" for index in range(1, 10)),
     }
 )
+
+
+def safe_ascii_temp_dir(garden_root: Path, run_name: str) -> Path:
+    """Return a pure-ASCII temp directory for simulation workers on Windows."""
+    resolved_root = Path(garden_root).expanduser().resolve()
+    direct = (resolved_root / "tmp" / run_name).resolve()
+    direct.relative_to(resolved_root)
+    if str(direct).isascii():
+        direct.mkdir(parents=True, exist_ok=True)
+        return direct
+
+    digest = hashlib.sha1(f"{resolved_root}\0{run_name}".encode()).hexdigest()[:12]
+    candidates: list[Path] = []
+    lbt_home = os.environ.get("LADYBUG_TOOLS_MCP_HOME")
+    if isinstance(lbt_home, str) and lbt_home.strip():
+        candidates.append(Path(lbt_home.strip()).expanduser().resolve() / "tmp" / "runs" / digest)
+    candidates.append(Path(tempfile.gettempdir()).resolve() / "lbt_mcp_runs" / digest)
+    sys_drive = (os.environ.get("SystemDrive") or "C:").rstrip("\\/")
+    candidates.append(
+        (Path(f"{sys_drive}{os.sep}") if os.name == "nt" else Path("/tmp")) / "lbt_mcp_tmp" / digest
+    )
+    for cand in candidates:
+        if str(cand).isascii():
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+    direct.mkdir(parents=True, exist_ok=True)
+    return direct
 
 
 def slugify_name(value: str) -> str:

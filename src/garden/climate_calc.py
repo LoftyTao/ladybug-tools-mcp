@@ -7,12 +7,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ladybug.datacollection import HourlyContinuousCollection, HourlyDiscontinuousCollection
-from ladybug.datatype.energyflux import Irradiance
+from ladybug.datacollection import HourlyContinuousCollection
 from ladybug.datatype.fraction import HumidityRatio, RelativeHumidity
 from ladybug.datatype.pressure import Pressure
 from ladybug.datatype.specificenergy import Enthalpy
-from ladybug.datatype.speed import WindSpeed
 from ladybug.datatype.temperature import DewPointTemperature, DryBulbTemperature, Temperature, WetBulbTemperature
 from ladybug.ddy import DDY
 from ladybug.designday import DesignDay
@@ -30,15 +28,14 @@ from ladybug.windprofile import WindProfile
 from garden.analysis_period import analysis_period_from_input, analysis_period_summary
 from garden.data_collection import (
     collection_from_dict,
-    data_collection_summary,
     load_data_collection,
     save_data_collection,
 )
 from garden.manifest import GardenManifest, utc_now_iso
 from garden.paths import slugify_name, to_posix_relative
 from garden.radiance.sky import WEA_ARTIFACT_TYPE, WEA_TARGET_TYPE
-from garden.run_energy.config import WEATHER_TARGET_TYPE, make_garden_weather_target, resolve_garden_weather_epw
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
+from garden.run_energy.config import make_garden_weather_target, resolve_garden_weather_epw
+from garden.contracts import make_artifact_receipt, make_report
 
 
 WEATHER_ARTIFACT_SUBDIR = "artifacts/weather"
@@ -56,6 +53,19 @@ _PSY_FUNCTIONS: dict[str, Any] = {
     name: getattr(psy, name)
     for name in dir(psy)
     if not name.startswith("_") and callable(getattr(psy, name)) and getattr(psy, name).__module__ == psy.__name__
+}
+
+_PSY_INPUT_UNITS: dict[str, str] = {
+    "db_temp": "C",
+    "wb_temp": "C",
+    "wet_bulb": "C",
+    "dew_pt": "C",
+    "t_kelvin": "K",
+    "rel_humid": "%",
+    "humid_ratio": "fraction",
+    "b_press": "Pa",
+    "enthalpy": "kJ/kg",
+    "reference_temp": "C",
 }
 
 _PSY_OUTPUT_DATATYPES = {
@@ -843,6 +853,27 @@ def _calc_sunpath(
     }
 
 
+def _normalize_psy_collection(col: Any, pname: str) -> Any:
+    """Convert a DataCollection input to the unit expected by ladybug.psychrometrics."""
+    expected = _PSY_INPUT_UNITS.get(pname)
+    if not expected:
+        return col
+    header = getattr(col, "header", None)
+    if header is None:
+        return col
+    current_unit = getattr(header, "unit", None)
+    if current_unit == expected:
+        return col
+    data_type = getattr(header, "data_type", None)
+    if data_type is not None and hasattr(data_type, "is_unit_acceptable"):
+        try:
+            if data_type.is_unit_acceptable(expected):
+                return col.to_unit(expected)
+        except Exception:
+            pass
+    return col
+
+
 def _calc_psychrometrics(
     *,
     garden_root_path: Path,
@@ -871,8 +902,9 @@ def _calc_psychrometrics(
         "t_kelvin": ("temperature_kelvin", "kelvin", "tk"),
     }
 
-    bound_kwargs: dict[str, Any] = {}
     collection_template: Any = None
+    template_name: str | None = None
+    collection_objs: dict[str, Any] = {}
     collection_args: dict[str, list[float]] = {}
     scalar_args: dict[str, float] = {}
 
@@ -887,7 +919,11 @@ def _calc_psychrometrics(
             c_val = inputs["temperature_c"]
             if isinstance(c_val, dict):
                 col = _resolve_collection_arg(garden_root_path, c_val, field_name="temperature_c")
-                collection_template = collection_template or col
+                col = _normalize_psy_collection(col, "db_temp")
+                if collection_template is None:
+                    collection_template = col
+                    template_name = pname
+                collection_objs[pname] = col
                 collection_args[pname] = [float(v) + 273.15 for v in col.values]
                 continue
             val = float(c_val) + 273.15
@@ -898,7 +934,11 @@ def _calc_psychrometrics(
             continue
         if isinstance(val, dict):
             col = _resolve_collection_arg(garden_root_path, val, field_name=pname)
-            collection_template = collection_template or col
+            col = _normalize_psy_collection(col, pname)
+            if collection_template is None:
+                collection_template = col
+                template_name = pname
+            collection_objs[pname] = col
             collection_args[pname] = [float(v) for v in col.values]
         else:
             scalar_args[pname] = float(val)
@@ -916,9 +956,17 @@ def _calc_psychrometrics(
         }
 
     n = len(collection_template)
-    for cname, cvals in collection_args.items():
-        if len(cvals) != n:
-            raise ValueError(f"Psychrometrics input {cname!r} length ({len(cvals)}) must match {n}.")
+    for cname, col_obj in collection_objs.items():
+        if len(col_obj) != n:
+            raise ValueError(
+                f"Psychrometrics input {cname!r} length ({len(col_obj)}) must match {n}."
+            )
+        if col_obj is not collection_template and hasattr(collection_template, "is_collection_aligned"):
+            if not collection_template.is_collection_aligned(col_obj):
+                raise ValueError(
+                    f"Psychrometrics input {cname!r} is not time-aligned with {template_name!r} "
+                    "(analysis periods or datetimes must match)."
+                )
 
     out_values_primary: list[float] = []
     out_values_secondary: list[float] = []
@@ -933,9 +981,18 @@ def _calc_psychrometrics(
         else:
             out_values_primary.append(float(res))
 
-    def _save_psy_col(vals: list[float], dt_cls: type[Any], unit_str: str, suffix_name: str) -> dict[str, Any]:
+    def _save_psy_col(
+        vals: list[float],
+        dt_cls: type[Any],
+        unit_str: str,
+        suffix_name: str,
+        *,
+        output_role: str | None = None,
+    ) -> tuple[dict[str, Any], Any]:
         meta = dict(collection_template.header.metadata or {})
         meta["psychrometrics_operation"] = op
+        if output_role:
+            meta["psychrometrics_output"] = output_role
         hdr = Header(
             dt_cls(),
             unit_str,
@@ -947,31 +1004,79 @@ def _calc_psychrometrics(
             if isinstance(collection_template, HourlyContinuousCollection)
             else type(collection_template)(hdr, vals, collection_template.datetimes)
         )
-        return save_data_collection(
+        if suffix_name:
+            resolved_identifier = (
+                f"{identifier}{suffix_name}" if identifier else f"psy_{op}{suffix_name}"
+            )
+        else:
+            resolved_identifier = identifier or f"psy_{op}"
+        source_meta: dict[str, Any] = {
+            "producer": "LB_Climate_Calc",
+            "action": "psychrometrics",
+            "operation": op,
+        }
+        if output_role:
+            source_meta["output_role"] = output_role
+        saved_col = save_data_collection(
             garden_root=garden_root_path,
             data_collection=out_col,
-            identifier=identifier or f"psy_{op}{suffix_name}",
-            source={"producer": "LB_Climate_Calc", "action": "psychrometrics", "operation": op},
+            identifier=resolved_identifier,
+            source=source_meta,
         )
+        return saved_col, out_col
 
     if op == "db_temp_and_hr_from_wb_rh":
-        s1 = _save_psy_col(out_values_primary, DryBulbTemperature, "C", "_db")
-        s2 = _save_psy_col(out_values_secondary, HumidityRatio, "fraction", "_hr")
-        return {
+        s1, col1 = _save_psy_col(
+            out_values_primary,
+            DryBulbTemperature,
+            "C",
+            "_db",
+            output_role="dry_bulb_temperature",
+        )
+        s2, col2 = _save_psy_col(
+            out_values_secondary,
+            HumidityRatio,
+            "fraction",
+            "_hr",
+            output_role="humidity_ratio",
+        )
+        dual_out: dict[str, Any] = {
             "target": s1["target"],
             "targets": {"dry_bulb_temperature": s1["target"], "humidity_ratio": s2["target"]},
-            "data_collection_targets": {"dry_bulb_temperature": s1["target"], "humidity_ratio": s2["target"]},
+            "data_collection_targets": {
+                "dry_bulb_temperature": s1["target"],
+                "humidity_ratio": s2["target"],
+            },
+            "artifact": s1["artifact"],
+            "artifacts": {
+                "dry_bulb_temperature": s1["artifact"],
+                "humidity_ratio": s2["artifact"],
+            },
+            "persistence_receipt": s1["persistence_receipt"],
+            "persistence_receipts": {
+                "dry_bulb_temperature": s1["persistence_receipt"],
+                "humidity_ratio": s2["persistence_receipt"],
+            },
             "summary_view": {
                 "garden_target": manifest.target(),
                 "operation": op,
                 "dry_bulb_temperature": s1["summary_view"],
                 "humidity_ratio": s2["summary_view"],
             },
-            "report": make_report(status="ok", message=f"Psychrometrics '{op}' DataCollections persisted."),
+            "report": make_report(
+                status="ok", message=f"Psychrometrics '{op}' DataCollections persisted."
+            ),
         }
+        if return_data_collection:
+            dual_out["data_collection"] = col1.to_dict()
+            dual_out["data_collections"] = {
+                "dry_bulb_temperature": col1.to_dict(),
+                "humidity_ratio": col2.to_dict(),
+            }
+        return dual_out
 
     dt_cls, unit_str = _PSY_OUTPUT_DATATYPES.get(op, (Temperature, "unit"))
-    saved = _save_psy_col(out_values_primary, dt_cls, unit_str, "")
+    saved, saved_col_obj = _save_psy_col(out_values_primary, dt_cls, unit_str, "")
     out: dict[str, Any] = {
         "target": saved["target"],
         "data_target": saved["target"],
@@ -986,16 +1091,194 @@ def _calc_psychrometrics(
         "report": make_report(status="ok", message=f"Psychrometrics '{op}' DataCollection persisted."),
     }
     if return_data_collection:
-        out["data_collection"] = load_data_collection(
-            garden_root=garden_root_path, data_collection_target=saved["target"]
-        ).to_dict()
+        out["data_collection"] = saved_col_obj.to_dict()
     return out
+
+
+def _calc_directional_irradiance(
+    *,
+    garden_root_path: Path,
+    manifest: GardenManifest,
+    weather_target: dict[str, Any] | None,
+    epw_path: str | None,
+    wea_path: str | None = None,
+    altitude: float = 90.0,
+    azimuth: float = 180.0,
+    ground_reflectance: float = 0.2,
+    isotropic: bool = True,
+    timestep: int = 1,
+    is_leap_year: bool = False,
+    analysis_period: dict[str, Any] | str | None = None,
+    hoys: list[float] | None = None,
+    identifier: str | None = None,
+    return_data_collection: bool = False,
+) -> dict[str, Any]:
+    """Compute hourly directional irradiance (total, direct, diffuse, reflected) via Wea.directional_irradiance."""
+    alt_val = float(altitude)
+    az_val = float(azimuth)
+    grd_val = float(ground_reflectance)
+    if not (-90.0 <= alt_val <= 90.0):
+        raise ValueError(f"altitude must be between -90 and 90 degrees; got {alt_val}.")
+    if not (0.0 <= az_val <= 360.0):
+        raise ValueError(f"azimuth must be between 0 and 360 degrees; got {az_val}.")
+    if not (0.0 <= grd_val <= 1.0):
+        raise ValueError(f"ground_reflectance must be between 0 and 1; got {grd_val}.")
+
+    source: dict[str, Any] = {
+        "producer": "LB_Climate_Calc",
+        "action": "directional_irradiance",
+        "altitude": alt_val,
+        "azimuth": az_val,
+        "ground_reflectance": grd_val,
+        "isotropic": bool(isotropic),
+    }
+
+    if wea_path is not None:
+        resolved_wea = _resolve_garden_path(
+            garden_root_path, wea_path, field_name="wea_path", suffix=".wea"
+        )
+        wea = Wea.from_file(
+            str(resolved_wea),
+            timestep=int(timestep),
+            is_leap_year=bool(is_leap_year),
+        )
+        source["wea_path"] = to_posix_relative(resolved_wea, garden_root_path)
+    else:
+        resolved_epw, _, _, epw_source = _resolve_weather_files(
+            garden_root_path=garden_root_path,
+            manifest=manifest,
+            weather_target=weather_target,
+            epw_path=epw_path,
+            stat_path=None,
+            ddy_path=None,
+            require_epw=True,
+        )
+        wea = Wea.from_epw_file(str(resolved_epw), timestep=int(timestep))
+        source.update(epw_source)
+
+    if analysis_period is not None:
+        ap = analysis_period_from_input(analysis_period)
+        if ap is not None:
+            wea = wea.filter_by_analysis_period(ap)
+            source["analysis_period"] = analysis_period_summary(ap)
+    if hoys:
+        wea = wea.filter_by_hoys([float(h) for h in hoys])
+        source["hoy_count"] = len(hoys)
+
+    total_irr, direct_irr, diffuse_irr, reflected_irr = wea.directional_irradiance(
+        altitude=alt_val,
+        azimuth=az_val,
+        ground_reflectance=grd_val,
+        isotropic=bool(isotropic),
+    )
+
+    orient_tag = f"alt{alt_val:g}_az{az_val:g}".replace("-", "m").replace(".", "p")
+    base_id = identifier or f"dir_irr_{orient_tag}"
+    component_cols = {
+        "total": total_irr,
+        "direct": direct_irr,
+        "diffuse": diffuse_irr,
+        "reflected": reflected_irr,
+    }
+    saved_map: dict[str, dict[str, Any]] = {}
+    for comp_name, col_obj in component_cols.items():
+        col_copy = col_obj.duplicate()
+        col_copy.header.metadata.update(
+            {
+                "irradiance_component": comp_name,
+                "altitude": alt_val,
+                "azimuth": az_val,
+                "ground_reflectance": grd_val,
+                "isotropic": bool(isotropic),
+            }
+        )
+        saved_map[comp_name] = save_data_collection(
+            garden_root=garden_root_path,
+            data_collection=col_copy,
+            identifier=f"{base_id}_{comp_name}",
+            source={**source, "component": comp_name},
+        )
+        component_cols[comp_name] = col_copy
+
+    primary = saved_map["total"]
+    targets_map = {k: v["target"] for k, v in saved_map.items()}
+    result: dict[str, Any] = {
+        "target": primary["target"],
+        "data_target": primary["target"],
+        "data_collection_target": primary["target"],
+        "targets": targets_map,
+        "data_collection_targets": targets_map,
+        "artifact": primary["artifact"],
+        "artifacts": {k: v["artifact"] for k, v in saved_map.items()},
+        "persistence_receipt": primary["persistence_receipt"],
+        "persistence_receipts": {k: v["persistence_receipt"] for k, v in saved_map.items()},
+        "summary_view": {
+            "garden_target": manifest.target(),
+            "action": "directional_irradiance",
+            "location": wea.location.to_dict(),
+            "altitude": alt_val,
+            "azimuth": az_val,
+            "ground_reflectance": grd_val,
+            "isotropic": bool(isotropic),
+            "data_collection": primary["summary_view"],
+            "components": {k: v["summary_view"] for k, v in saved_map.items()},
+            "targets": targets_map,
+        },
+        "report": make_report(
+            status="ok",
+            message=(
+                f"Directional hourly irradiance (alt={alt_val:g}, az={az_val:g}) "
+                "computed and persisted (total, direct, diffuse, reflected)."
+            ),
+        ),
+    }
+    if return_data_collection:
+        result["data_collection"] = component_cols["total"].to_dict()
+        result["data_collections"] = {k: v.to_dict() for k, v in component_cols.items()}
+    return result
+
+
+def calculate_directional_irradiance(
+    *,
+    garden_root: str,
+    weather_target: dict[str, Any] | None = None,
+    epw_path: str | None = None,
+    wea_path: str | None = None,
+    altitude: float = 90.0,
+    azimuth: float = 180.0,
+    ground_reflectance: float = 0.2,
+    isotropic: bool = True,
+    timestep: int = 1,
+    is_leap_year: bool = False,
+    analysis_period: dict[str, Any] | str | None = None,
+    hoys: list[float] | None = None,
+    identifier: str | None = None,
+    return_data_collection: bool = False,
+) -> dict[str, Any]:
+    """Compute hourly directional irradiance components (total, direct, diffuse, reflected) from EPW/WEA."""
+    garden_root_path = Path(garden_root).expanduser().resolve()
+    manifest = GardenManifest.read(garden_root_path)
+    return _calc_directional_irradiance(
+        garden_root_path=garden_root_path,
+        manifest=manifest,
+        weather_target=weather_target,
+        epw_path=epw_path,
+        wea_path=wea_path,
+        altitude=altitude,
+        azimuth=azimuth,
+        ground_reflectance=ground_reflectance,
+        isotropic=isotropic,
+        timestep=timestep,
+        is_leap_year=is_leap_year,
+        analysis_period=analysis_period,
+        hoys=hoys,
+        identifier=identifier,
+        return_data_collection=return_data_collection,
+    )
 
 
 def _calc_skymodel(
     *,
-    garden_root_path: Path,
-    manifest: GardenManifest,
     operation: str,
     inputs: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1242,9 +1525,14 @@ def climate_calc(
     action: str,
     weather_target: dict[str, Any] | None = None,
     epw_path: str | None = None,
+    wea_path: str | None = None,
     stat_path: str | None = None,
     ddy_path: str | None = None,
     location: dict[str, Any] | None = None,
+    altitude: float = 90.0,
+    azimuth: float = 180.0,
+    ground_reflectance: float = 0.2,
+    isotropic: bool = True,
     translation_type: str | None = None,
     percentile: float = 0.4,
     annual_percentile: float = 0.4,
@@ -1387,12 +1675,48 @@ def climate_calc(
             identifier=identifier,
             return_data_collection=return_data_collection,
         )
+    if act == "directional_irradiance":
+        in_map = dict(inputs or {})
+        return _calc_directional_irradiance(
+            garden_root_path=garden_root_path,
+            manifest=manifest,
+            weather_target=weather_target,
+            epw_path=epw_path,
+            wea_path=wea_path or in_map.get("wea_path"),
+            altitude=float(in_map.get("altitude", altitude)),
+            azimuth=float(in_map.get("azimuth", azimuth)),
+            ground_reflectance=float(in_map.get("ground_reflectance", ground_reflectance)),
+            isotropic=bool(in_map.get("isotropic", isotropic)),
+            timestep=timestep,
+            is_leap_year=is_leap_year,
+            analysis_period=analysis_period,
+            hoys=hoys,
+            identifier=identifier,
+            return_data_collection=return_data_collection,
+        )
     if act == "skymodel":
         if not operation:
             raise ValueError("operation is required for action='skymodel'.")
+        if str(operation).strip().lower() == "directional_irradiance":
+            in_map = dict(inputs or {})
+            return _calc_directional_irradiance(
+                garden_root_path=garden_root_path,
+                manifest=manifest,
+                weather_target=weather_target,
+                epw_path=epw_path,
+                wea_path=wea_path or in_map.get("wea_path"),
+                altitude=float(in_map.get("altitude", altitude)),
+                azimuth=float(in_map.get("azimuth", azimuth)),
+                ground_reflectance=float(in_map.get("ground_reflectance", ground_reflectance)),
+                isotropic=bool(in_map.get("isotropic", isotropic)),
+                timestep=timestep,
+                is_leap_year=is_leap_year,
+                analysis_period=analysis_period,
+                hoys=hoys,
+                identifier=identifier,
+                return_data_collection=return_data_collection,
+            )
         return _calc_skymodel(
-            garden_root_path=garden_root_path,
-            manifest=manifest,
             operation=operation,
             inputs=inputs or {},
         )
@@ -1426,8 +1750,9 @@ def climate_calc(
         )
     raise ValueError(
         f"Unsupported action {action!r}. Allowed: inspect_weather, translate_weather, "
-        "write_epw, write_ddy, sunpath, psychrometrics, skymodel, wind_profile, magnetic_north."
+        "write_epw, write_ddy, sunpath, psychrometrics, skymodel, directional_irradiance, "
+        "wind_profile, magnetic_north."
     )
 
 
-__all__ = ["climate_calc"]
+__all__ = ["calculate_directional_irradiance", "climate_calc"]

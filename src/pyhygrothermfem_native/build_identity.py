@@ -7,12 +7,157 @@ from hashlib import sha1, sha256
 import json
 from pathlib import Path
 import subprocess
+from typing import Any
 
 
 _NON_INPUT_NAMES = frozenset({
     '.git', '.github', '.pytest_cache', 'build', 'dist', 'doc', 'docs',
     'patches', 'tests', '__pycache__',
 })
+
+# Codified sole permitted delta between pinned vendor/pyHygroThermFEM-Fairyfly
+# and the bundled src/pyhygrothermfem_fairyfly copy: distribution version fallback
+# so in-process runs under host package ``lbt-mcp`` do not fail with
+# PackageNotFoundError when standalone ``pyHygroThermFEM-Fairyfly`` metadata is absent.
+_BUNDLED_RUN_IMPORT_BLOCK = (
+    'from importlib.metadata import PackageNotFoundError, version',
+    'from io import BytesIO',
+    '',
+    '',
+    'def _package_version():',
+    '    """Return the distribution version for pyHygroThermFEM-Fairyfly or host package."""',
+    "    for dist_name in ('pyHygroThermFEM-Fairyfly', 'lbt-mcp'):",
+    '        try:',
+    '            return version(dist_name)',
+    '        except PackageNotFoundError:',
+    '            continue',
+    "    return '0.1.0+bundled'",
+)
+_VENDOR_RUN_IMPORT_PAIR = (
+    'from importlib.metadata import version',
+    'from io import BytesIO',
+)
+_VENDOR_RUN_VERSION_CALL = "        'pyhygrothermfem_fairyfly': version('pyHygroThermFEM-Fairyfly'),"
+_BUNDLED_RUN_VERSION_CALL = "        'pyhygrothermfem_fairyfly': _package_version(),"
+_EXPECTED_RUN_VERSION_CALL_COUNT = 2
+
+
+def apply_bundled_run_py_patch(vendor_run_bytes: bytes) -> bytes:
+    """Apply the codified host-package version-fallback patch to vendor run.py bytes."""
+    newline = '\r\n' if b'\r\n' in vendor_run_bytes else '\n'
+    text = vendor_run_bytes.decode('utf-8')
+    vendor_header = newline.join(_VENDOR_RUN_IMPORT_PAIR)
+    bundled_header = newline.join(_BUNDLED_RUN_IMPORT_BLOCK)
+    if text.count(vendor_header) != 1:
+        raise RuntimeError(
+            'Unable to apply bundled run.py version-fallback patch: expected exact '
+            'import header once in vendor/pyHygroThermFEM-Fairyfly/pyhygrothermfem_fairyfly/run.py.'
+        )
+    if text.count(_VENDOR_RUN_VERSION_CALL) != _EXPECTED_RUN_VERSION_CALL_COUNT:
+        raise RuntimeError(
+            'Unable to apply bundled run.py version-fallback patch: expected '
+            f'{_EXPECTED_RUN_VERSION_CALL_COUNT} version() provenance sites in vendor run.py, '
+            f'found {text.count(_VENDOR_RUN_VERSION_CALL)}.'
+        )
+    patched = text.replace(vendor_header, bundled_header, 1)
+    patched = patched.replace(_VENDOR_RUN_VERSION_CALL, _BUNDLED_RUN_VERSION_CALL)
+    return patched.encode('utf-8')
+
+
+def expected_bundled_python_sources(repo_root: Path) -> dict[str, bytes]:
+    """Derive canonical bundled Python file bytes from the pinned vendor submodule."""
+    repo_root = Path(repo_root).resolve()
+    vendor_pkg = repo_root / 'vendor' / 'pyHygroThermFEM-Fairyfly' / 'pyhygrothermfem_fairyfly'
+    if not vendor_pkg.is_dir():
+        raise RuntimeError(
+            f'Missing vendored pyHygroThermFEM-Fairyfly Python package at {vendor_pkg}. '
+            'Run `git submodule update --init --recursive`.'
+        )
+    expected: dict[str, bytes] = {}
+    for path in sorted(vendor_pkg.rglob('*.py')):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(vendor_pkg).as_posix()
+        raw = path.read_bytes()
+        expected[rel] = apply_bundled_run_py_patch(raw) if rel == 'run.py' else raw
+    if not {'run.py', '_build_source.py', '__init__.py'}.issubset(expected):
+        raise RuntimeError(
+            f'Incomplete vendored pyhygrothermfem_fairyfly Python sources in {vendor_pkg}'
+        )
+    return expected
+
+
+def verify_vendor_sync(repo_root: Path, *, strict: bool = True) -> dict[str, Any]:
+    """Verify src/pyhygrothermfem_fairyfly/*.py matches vendor + codified run.py patch."""
+    repo_root = Path(repo_root).resolve()
+    vendor_root = repo_root / 'vendor' / 'pyHygroThermFEM-Fairyfly'
+    package_root = repo_root / 'src' / 'pyhygrothermfem_fairyfly'
+    expected = expected_bundled_python_sources(repo_root)
+    actual: dict[str, bytes] = {}
+    if package_root.is_dir():
+        for path in sorted(package_root.rglob('*.py')):
+            if path.is_file():
+                actual[path.relative_to(package_root).as_posix()] = path.read_bytes()
+
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    drifted = sorted(
+        rel for rel in set(expected) & set(actual)
+        if actual[rel] != expected[rel]
+    )
+    in_sync = not (missing or extra or drifted)
+    source_commit, kernel_commit = _resolve_commits(vendor_root)
+    report: dict[str, Any] = {
+        'in_sync': in_sync,
+        'file_count': len(expected),
+        'patched_files': ['run.py'],
+        'missing': missing,
+        'extra': extra,
+        'drifted': drifted,
+        'source_commit': source_commit,
+        'kernel_commit': kernel_commit,
+    }
+    if strict and not in_sync:
+        details: list[str] = []
+        if missing:
+            details.append(f'missing={missing}')
+        if extra:
+            details.append(f'extra={extra}')
+        if drifted:
+            details.append(f'drifted={drifted}')
+        raise RuntimeError(
+            'Bundled src/pyhygrothermfem_fairyfly Python sources drifted from pinned '
+            f'vendor/pyHygroThermFEM-Fairyfly ({"; ".join(details)}). '
+            'Run `python src/pyhygrothermfem_native/build_identity.py sync --root .` '
+            'and rebuild _native if sources changed.'
+        )
+    return report
+
+
+def sync_from_vendor(repo_root: Path, *, check_only: bool = False) -> dict[str, Any]:
+    """Synchronize src/pyhygrothermfem_fairyfly/*.py from vendor + codified run.py patch."""
+    repo_root = Path(repo_root).resolve()
+    package_root = repo_root / 'src' / 'pyhygrothermfem_fairyfly'
+    expected = expected_bundled_python_sources(repo_root)
+    before = verify_vendor_sync(repo_root, strict=False)
+    if check_only:
+        return {**before, 'updated': [], 'removed': []}
+
+    updated: list[str] = []
+    removed: list[str] = []
+    for rel, content in expected.items():
+        dest = package_root / rel
+        if not dest.is_file() or dest.read_bytes() != content:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            updated.append(rel)
+    for rel in before['extra']:
+        extra_path = package_root / rel
+        if extra_path.is_file():
+            extra_path.unlink()
+            removed.append(rel)
+    after = verify_vendor_sync(repo_root, strict=True)
+    return {**after, 'updated': sorted(updated), 'removed': sorted(removed)}
 
 
 def _canonical(value: object) -> bytes:
@@ -100,6 +245,7 @@ def prepare_identity(repo_root: Path) -> dict[str, object]:
             'Run `git submodule update --init --recursive`.'
         )
 
+    verify_vendor_sync(repo_root, strict=True)
     python_sha256 = python_source_manifest(package_root)
     source_commit, kernel_commit = _resolve_commits(vendor_root)
 
@@ -172,16 +318,32 @@ def finalize_package(output_dir: Path, identity_path: Path, native_path: Path) -
 
 
 def main() -> None:
-    """CLI entrypoint invoked by CMake during configure."""
+    """CLI entrypoint invoked by CMake during configure or for vendor sync checks."""
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     cfg = sub.add_parser('configure')
     cfg.add_argument('--root', type=Path, required=True)
     cfg.add_argument('--header', type=Path, required=True)
     cfg.add_argument('--identity-file', type=Path, required=True)
+
+    ver = sub.add_parser('verify-sync')
+    ver.add_argument('--root', type=Path, default=Path('.'))
+
+    syn = sub.add_parser('sync')
+    syn.add_argument('--root', type=Path, default=Path('.'))
+    syn.add_argument('--check', action='store_true')
+
     args = parser.parse_args()
     if args.command == 'configure':
         configure_header(args.root, args.header, args.identity_file)
+    elif args.command == 'verify-sync':
+        report = verify_vendor_sync(args.root, strict=True)
+        print(json.dumps(report, indent=2, sort_keys=True))
+    elif args.command == 'sync':
+        report = sync_from_vendor(args.root, check_only=bool(args.check))
+        print(json.dumps(report, indent=2, sort_keys=True))
+        if args.check and not report['in_sync']:
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':

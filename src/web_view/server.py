@@ -485,21 +485,6 @@ def start_rune_web_server(
         return dict(info)
 
 
-def get_rune_web_server_info(garden_root: str | Path) -> dict[str, Any] | None:
-    """Return running web server metadata for a Garden, if active."""
-    root = Path(garden_root).expanduser().resolve()
-    key = windows_path_key(root)
-    with _SERVER_LOCK:
-        entry = _WEB_SERVERS.get(key)
-        if entry is None:
-            return None
-        _, thread, info = entry
-        if not thread.is_alive():
-            _WEB_SERVERS.pop(key, None)
-            return None
-        return dict(info)
-
-
 def stop_rune_web_server(*, garden_root: str | Path) -> dict[str, Any]:
     """Shut down the running HTTP server for a Garden if active."""
     root = Path(garden_root).expanduser().resolve()

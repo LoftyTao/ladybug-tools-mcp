@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -632,30 +631,6 @@ def split_room_types(
         for room_id in room_ids:
             assignments[room_id] = replace(plan.assignments[room_id], room_type=name)
     return _build_plan(assignments)
-
-CATEGORY_PROGRAMS = {
-    "office": "2019::MediumOffice::OpenOffice",
-    "conference": "2019::MediumOffice::Conference",
-    "corridor": "2019::MediumOffice::Corridor",
-    "restroom": "2019::MediumOffice::Restroom",
-    "classroom": "2019::PrimarySchool::Classroom",
-    "patient": "2019::Hospital::PatRoom",
-    "retail": "2019::Retail::Retail",
-    "hotel": "2019::LargeHotel::GuestRoom",
-    "bedroom": "2019::HighriseApartment::Apartment",
-    "living": "2019::HighriseApartment::Apartment",
-    "kitchen": "2019::FullServiceRestaurant::Kitchen",
-    "kitchen_dining": "2019::FullServiceRestaurant::Dining",
-    "dining": "2019::FullServiceRestaurant::Dining",
-    "storage": "2019::MediumOffice::Storage",
-    "lobby": "2019::LargeHotel::Lobby",
-    "stair": "2019::MediumOffice::Stair",
-    "mechanical": "2019::MediumOffice::Elec/MechRoom",
-    "laundry": "2019::MediumOffice::Storage",
-    "elevator": "2019::MediumOffice::Storage",
-    "plenum": "Plenum",
-    "default": "2019::MediumOffice::OpenOffice",
-}
 
 
 @dataclass(frozen=True)

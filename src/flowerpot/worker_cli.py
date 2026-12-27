@@ -31,42 +31,15 @@ from garden.dragonfly_core.model_io import (
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the worker CLI and print a JSON response to stdout."""
+    """Run the persistent JSON Lines worker CLI session over stdin/stdout."""
     parser = argparse.ArgumentParser(prog="flowerpot-worker")
     parser.add_argument(
         "--session",
         action="store_true",
         help="Read JSON Lines requests from stdin and keep the worker process alive.",
     )
-    parser.add_argument(
-        "action",
-        nargs="?",
-        choices=(
-            "garden_create",
-            "garden_list",
-            "honeybee_link",
-            "dragonfly_link",
-            "ironbug_hvac_specification",
-            "energy_properties_input",
-            "radiance_properties_input",
-        ),
-    )
-    args = parser.parse_args(argv)
-
-    if args.session:
-        return _run_session()
-    if not args.action:
-        parser.error("action is required unless --session is used")
-
-    try:
-        request = json.loads(sys.stdin.read() or "{}")
-        response = _dispatch(args.action, request)
-    except Exception as error:
-        response = {"error": str(error)}
-
-    sys.stdout.write(json.dumps(response, ensure_ascii=True))
-    sys.stdout.flush()
-    return 0
+    parser.parse_args(argv)
+    return _run_session()
 
 
 def _run_session() -> int:

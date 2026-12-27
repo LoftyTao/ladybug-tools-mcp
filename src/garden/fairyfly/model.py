@@ -46,7 +46,7 @@ from garden.model_io import (
     _load_model,
     _model_filename,
     _model_target_for_manifest,
-    _resolve_model_target,
+    resolve_model_target_for_object_targets,
     _save_model,
 )
 from garden.paths import (
@@ -57,9 +57,8 @@ from garden.paths import (
     to_posix_relative,
 )
 from garden.visualize.artifacts import save_visualization_set
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_persistence_receipt, make_report
+from garden.contracts import make_artifact_receipt, make_persistence_receipt, make_report
 
-FAIRYFLY_MODELS_DIR = Path("models") / "fairyfly"
 DEFAULT_SHAPE_COLOR = Color(180, 180, 180)
 DEFAULT_BOUNDARY_COLOR = Color(50, 110, 200)
 _THERM_RESULT_UNITS = {
@@ -126,11 +125,6 @@ def model_filename(model_identifier: str) -> str:
     return _model_filename(model_identifier, "fairyfly")
 
 
-def fairyfly_model_path(garden_root: Path, model_identifier: str) -> Path:
-    """Return the FFJSON path for a model identifier."""
-    return garden_root / FAIRYFLY_MODELS_DIR / _model_filename(model_identifier, "fairyfly")
-
-
 def model_target_for_manifest(
     garden_id: str,
     model_identifier: str,
@@ -141,26 +135,11 @@ def model_target_for_manifest(
     return _model_target_for_manifest(garden_id, model_identifier, "fairyfly", path)
 
 
-def normalize_fairyfly_model_target(value: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalize a Fairyfly model target."""
-    if not isinstance(value, dict):
-        raise ValueError("Fairyfly model target must be a dictionary.")
-    if value.get("target_type") != "fairyfly_model":
-        raise ValueError("Fairyfly model target must have target_type 'fairyfly_model'.")
-    if value.get("domain") != "fairyfly":
-        raise ValueError("Fairyfly model target must have domain 'fairyfly'.")
-    model_identifier = value.get("model_identifier")
-    if not isinstance(model_identifier, str) or not model_identifier:
-        raise ValueError("Fairyfly model target requires model_identifier.")
-    return dict(value)
-
-
 def load_fairyfly_model(garden_root: Path, model_target: dict[str, Any]) -> Model:
     """Load a Fairyfly model from a Garden model target."""
     return _load_model(
         garden_root,
         model_target,
-        normalize_target=normalize_fairyfly_model_target,
         target_kind="fairyfly",
         loader=lambda path: Model.from_dict(json.loads(path.read_text(encoding="utf-8"))),
     )
@@ -171,11 +150,10 @@ def resolve_model_target(
     model_target: dict[str, Any] | None = None,
 ) -> tuple[GardenManifest, dict[str, Any]]:
     """Resolve an explicit Fairyfly model target or the Garden base Fairyfly model."""
-    return _resolve_model_target(
+    return resolve_model_target_for_object_targets(
         garden_root,
-        model_target,
+        model_target=model_target,
         domain="fairyfly",
-        normalize_target=normalize_fairyfly_model_target,
     )
 
 
@@ -1208,11 +1186,6 @@ def _model_update_response(
     }
 
 
-def _unique_material_for_file(model: Model) -> None:
-    """Keep Model shapes valid after in-place edits."""
-    _ = model
-
-
 def create_fairyfly_model(
     *,
     garden_root: str,
@@ -1411,129 +1384,6 @@ def _find_model_entity(entities: Iterable[Any], key: str, label: str) -> Any:
     if len(by_name) > 1:
         raise ValueError(f"Multiple {label} entries match display_name {key!r}; pass identifier.")
     raise KeyError(f"Fairyfly {label} not found: {key!r}.")
-
-
-def add_fairyfly_shape_to_model(
-    *,
-    garden_root: str,
-    vertices_2d: list[list[float]],
-    material: Any,
-    model_target: dict[str, Any] | None = None,
-    name: str | None = None,
-    holes_2d: list[list[list[float]]] | None = None,
-    rgb_color: list[int] | None = None,
-    tolerance: float | None = None,
-    plane: Plane | dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Add a 2D Fairyfly Shape to a Garden-backed model."""
-    garden_root_path = require_garden_root(garden_root)
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
-    model = load_fairyfly_model(garden_root_path, resolved_model_target)
-    effective_plane = _plane_from_spec(plane) or (
-        getattr(model.properties.therm, "therm_plane", None) if model.shapes else None
-    )
-    shape = Shape(
-        face3d_from_vertices_2d(
-            vertices_2d, holes_2d=holes_2d, tolerance=tolerance, plane=effective_plane
-        )
-    )
-    if name:
-        shape.display_name = name
-    material_obj = coerce_fairyfly_material(material, garden_root=garden_root_path)
-    color = _color_from_rgb(rgb_color)
-    if color is not None:
-        material_obj = material_obj.duplicate()
-        material_obj.color = color
-    shape.properties.therm.material = material_obj
-    model.add_shape(shape)
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root_path, manifest, resolved_model_target, model
-    )
-    return _model_update_response(
-        model=model,
-        model_target=updated_model_target,
-        garden_id=manifest.garden_id,
-        persisted_path=persisted_path,
-        operation="add_fairyfly_shape_to_model",
-        message=f"Added Fairyfly shape: {shape.display_name}",
-        change_details={
-            "added_shape": {
-                "identifier": shape.identifier,
-                "display_name": shape.display_name,
-                "area": shape.area,
-                "material": shape.properties.therm.material.display_name,
-            }
-        },
-    )
-
-
-def add_fairyfly_boundary_to_model(
-    *,
-    garden_root: str,
-    line_segments_2d: list[list[list[float]]],
-    temperature: float | None = None,
-    film_coefficient: float | None = None,
-    model_target: dict[str, Any] | None = None,
-    name: str | None = None,
-    emissivity: float = 1.0,
-    radiant_temperature: float | None = None,
-    heat_flux: float = 0,
-    relative_humidity: float = 0.5,
-    u_factor_tag: str | None = None,
-    rgb_color: list[int] | None = None,
-    condition_name: str | None = None,
-    condition: dict[str, Any] | None = None,
-    plane: Plane | dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Add a 2D Fairyfly Boundary to a Garden-backed model."""
-    garden_root_path = require_garden_root(garden_root)
-    manifest, resolved_model_target = resolve_model_target(garden_root_path, model_target)
-    model = load_fairyfly_model(garden_root_path, resolved_model_target)
-    effective_plane = _plane_from_spec(plane) or (
-        getattr(model.properties.therm, "therm_plane", None) if model.shapes else None
-    )
-    boundary = Boundary(
-        line_segments3d_from_segments_2d(line_segments_2d, plane=effective_plane)
-    )
-    if name:
-        boundary.display_name = name
-    cond_obj = coerce_fairyfly_condition(
-        {
-            "temperature": temperature,
-            "film_coefficient": film_coefficient,
-            "emissivity": emissivity,
-            "radiant_temperature": radiant_temperature,
-            "heat_flux": heat_flux,
-            "relative_humidity": relative_humidity,
-            "condition_name": condition_name,
-            "condition": condition,
-            "name": name,
-            "rgb_color": rgb_color,
-        }
-    )
-    boundary.properties.therm.condition = cond_obj
-    boundary.properties.therm.u_factor_tag = u_factor_tag
-    model.add_boundary(boundary)
-    updated_model_target, persisted_path = _save_changed_model(
-        garden_root_path, manifest, resolved_model_target, model
-    )
-    return _model_update_response(
-        model=model,
-        model_target=updated_model_target,
-        garden_id=manifest.garden_id,
-        persisted_path=persisted_path,
-        operation="add_fairyfly_boundary_to_model",
-        message=f"Added Fairyfly boundary: {boundary.display_name}",
-        change_details={
-            "added_boundary": {
-                "identifier": boundary.identifier,
-                "display_name": boundary.display_name,
-                "length": boundary.length,
-                "condition": cond_obj.display_name,
-                "u_factor_tag": u_factor_tag,
-            }
-        },
-    )
 
 
 def edit_fairyfly_model_entities(

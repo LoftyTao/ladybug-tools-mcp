@@ -17,12 +17,10 @@ from garden.analysis_period import (
     analysis_period_from_input,
     analysis_period_summary,
 )
-from ladybug_tools_mcp.contracts import make_report
+from garden.contracts import make_report
 from garden.data_collection import data_collection_summary, save_data_collection
-from garden.libraries.properties import (
-    get_garden_properties_library_object,
-    save_garden_properties_library_object,
-)
+from garden.energy._common import _save_library_result
+from garden.libraries.properties import get_garden_properties_library_object
 
 
 def _date_from_input(data: dict[str, Any] | list[Any] | tuple[Any, ...] | str | None, *, field_name: str) -> Date | None:
@@ -273,17 +271,6 @@ def _schedule_type_limit_from_input(
         raise ValueError(f"schedule_type_limit must be a valid ScheduleTypeLimit dictionary. {exc}") from exc
 
 
-def _schedule_day_summary(schedule_day: ScheduleDay) -> dict[str, Any]:
-    return {
-        "type": "ScheduleDay",
-        "identifier": schedule_day.identifier,
-        "value_count": len(schedule_day.values),
-        "time_count": len(schedule_day.times),
-        "is_constant": schedule_day.is_constant,
-        "interpolate": schedule_day.interpolate,
-    }
-
-
 def _schedule_day_from_values(
     *,
     identifier: str,
@@ -487,16 +474,6 @@ def _rules_from_interval_specs(
     return parsed
 
 
-def _schedule_rule_summary(schedule_rule: ScheduleRule) -> dict[str, Any]:
-    return {
-        "type": "ScheduleRule",
-        "schedule_day_identifier": schedule_rule.schedule_day.identifier,
-        "start_date": schedule_rule.start_date.to_dict(),
-        "end_date": schedule_rule.end_date.to_dict(),
-        "days_applied": schedule_rule.days_applied,
-    }
-
-
 def _schedule_ruleset_summary(schedule_ruleset: ScheduleRuleset) -> dict[str, Any]:
     return {
         "type": "ScheduleRuleset",
@@ -592,22 +569,13 @@ def create_schedule_type_limit(
             message=f"Created ScheduleTypeLimit: {type_limit.identifier}",
         ),
     }
-    if garden_root:
-        saved = save_garden_properties_library_object(
-            garden_root=garden_root,
-            domain="honeybee_energy",
-            object_family="schedule_type_limit",
-            object_dict=result["object_dict"],
-        )
-        result["target"] = saved["target"]
-        result["persistence_receipt"] = saved["persistence_receipt"]
-        result["summary_view"]["target"] = saved["target"]
-        result["summary_view"]["ready_for"] = (
-            "EP_Create_Schedule_Ruleset.schedule_type_limit"
-        )
-        if not return_object_dict:
-            result.pop("object_dict", None)
-    return result
+    return _save_library_result(
+        result,
+        garden_root=garden_root,
+        object_family="schedule_type_limit",
+        ready_for="EP_Create_Schedule_Ruleset.schedule_type_limit",
+        return_object_dict=return_object_dict,
+    )
 
 
 def create_schedule_fixed_interval(
@@ -711,90 +679,15 @@ def create_schedule_fixed_interval(
     }
     if data_persistence_receipt is not None:
         result["data_persistence_receipt"] = data_persistence_receipt
-    if garden_root:
-        saved = save_garden_properties_library_object(
-            garden_root=garden_root,
-            domain="honeybee_energy",
-            object_family="schedule",
-            object_dict=result["object_dict"],
-        )
-        result["target"] = saved["target"]
-        result["persistence_receipt"] = saved["persistence_receipt"]
-        result["summary_view"]["target"] = saved["target"]
-        result["summary_view"]["ready_for"] = (
+    return _save_library_result(
+        result,
+        garden_root=garden_root,
+        object_family="schedule",
+        ready_for=(
             "create_program_type schedule fields or edit_honeybee_shade.transmittance_schedule"
-        )
-        if not return_object_dict:
-            result.pop("object_dict", None)
-    return result
-
-
-def create_schedule_day(
-    *,
-    identifier: str,
-    values: list[float],
-    times: list[dict[str, Any] | str] | None = None,
-    interpolate: bool = False,
-) -> dict[str, Any]:
-    """Create a Honeybee Energy ScheduleDay."""
-    schedule_day = _schedule_day_from_values(
-        identifier=identifier,
-        values=values,
-        times=times,
-        interpolate=interpolate,
+        ),
+        return_object_dict=return_object_dict,
     )
-
-    return {
-        "object_dict": schedule_day.to_dict(),
-        "summary_view": _schedule_day_summary(schedule_day),
-        "report": make_report(
-            status="ok",
-            message=f"Created ScheduleDay: {schedule_day.identifier}",
-        ),
-    }
-
-
-def create_schedule_rule(
-    *,
-    schedule_day: dict[str, Any],
-    apply_sunday: bool = False,
-    apply_monday: bool = False,
-    apply_tuesday: bool = False,
-    apply_wednesday: bool = False,
-    apply_thursday: bool = False,
-    apply_friday: bool = False,
-    apply_saturday: bool = False,
-    start_date: dict[str, Any] | str | None = None,
-    end_date: dict[str, Any] | str | None = None,
-) -> dict[str, Any]:
-    """Create a Honeybee Energy ScheduleRule."""
-    schedule_day_obj = _schedule_day_from_input(schedule_day, field_name="_schedule_day")
-    start_date_obj = _date_from_input(start_date, field_name="start_date")
-    end_date_obj = _date_from_input(end_date, field_name="end_date")
-    try:
-        schedule_rule = ScheduleRule(
-            schedule_day_obj,
-            apply_sunday=apply_sunday,
-            apply_monday=apply_monday,
-            apply_tuesday=apply_tuesday,
-            apply_wednesday=apply_wednesday,
-            apply_thursday=apply_thursday,
-            apply_friday=apply_friday,
-            apply_saturday=apply_saturday,
-            start_date=start_date_obj,
-            end_date=end_date_obj,
-        )
-    except Exception as exc:  # pragma: no cover - SDK-raised diagnostics
-        raise ValueError(f"Invalid ScheduleRule input. {exc}") from exc
-
-    return {
-        "object_dict": schedule_rule.to_dict(),
-        "summary_view": _schedule_rule_summary(schedule_rule),
-        "report": make_report(
-            status="ok",
-            message=f"Created ScheduleRule for ScheduleDay: {schedule_day_obj.identifier}",
-        ),
-    }
 
 
 def create_schedule_ruleset(
@@ -1094,19 +987,12 @@ def create_schedule_ruleset(
     }
     if data_persistence_receipt is not None:
         result["data_persistence_receipt"] = data_persistence_receipt
-    if garden_root:
-        saved = save_garden_properties_library_object(
-            garden_root=garden_root,
-            domain="honeybee_energy",
-            object_family="schedule",
-            object_dict=result["object_dict"],
-        )
-        result["target"] = saved["target"]
-        result["persistence_receipt"] = saved["persistence_receipt"]
-        result["summary_view"]["target"] = saved["target"]
-        result["summary_view"]["ready_for"] = (
+    return _save_library_result(
+        result,
+        garden_root=garden_root,
+        object_family="schedule",
+        ready_for=(
             "create_program_type schedule fields or edit_honeybee_shade.transmittance_schedule"
-        )
-        if not return_object_dict:
-            result.pop("object_dict", None)
-    return result
+        ),
+        return_object_dict=return_object_dict,
+    )

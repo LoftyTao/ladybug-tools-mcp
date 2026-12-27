@@ -22,7 +22,12 @@ from honeybee_energy.result.eui import eui_from_sql
 from honeybee_energy.simulation.parameter import SimulationParameter
 from ladybug.sql import SQLiteResult
 
-from garden.background import submit_worker_process
+from garden.background import (
+    _json_safe,
+    _record_worker_pid,
+    _worker_environment,
+    submit_worker_process,
+)
 from garden.dragonfly_des.export import (
     DES_FEATURE_GEOJSON_ARTIFACT_TYPE,
     DES_SCENARIO_CSV_ARTIFACT_TYPE,
@@ -40,7 +45,6 @@ from garden.run_energy.config import resolve_garden_weather_epw
 from garden.run_ledger import RunManager, serialized_run_start
 from garden.urbanopt_cli import (
     CONFIG_NEXT_TOOL,
-    DEFAULT_LOCAL_RUNTIME_NETWORK_POLICY,
     attach_runtime_diagnostics,
     discover_urbanopt_outputs,
     failed_urbanopt_job_error,
@@ -52,8 +56,7 @@ from garden.urbanopt_cli import (
     run_urbanopt_default_report_with_cli_bundle,
     run_urbanopt_energy_with_cli_bundle,
 )
-from ladybug_tools_mcp.contracts import make_artifact_receipt, make_report
-from ladybug_tools_mcp.runtime_home import safe_ascii_temp_dir
+from garden.contracts import make_artifact_receipt, make_report
 
 URBANOPT_ARTIFACT_DOMAIN = "urbanopt"
 URBANOPT_PROJECT_FOLDER_ARTIFACT_TYPE = "urbanopt_project_folder"
@@ -62,7 +65,6 @@ URBANOPT_RUN_DOMAIN = "urbanopt"
 URBANOPT_RUN_RECIPE = "run_energy"
 URBANOPT_RUN_ROOT = Path("runs") / "urbanopt"
 URBANOPT_RUN_INDEX = URBANOPT_RUN_ROOT / "index.json"
-DEFAULT_URBANOPT_NETWORK_POLICY = DEFAULT_LOCAL_RUNTIME_NETWORK_POLICY
 
 _URBANOPT_RUNS = RunManager(
     domain=URBANOPT_RUN_DOMAIN,
@@ -71,7 +73,6 @@ _URBANOPT_RUNS = RunManager(
     default_recipe=URBANOPT_RUN_RECIPE,
     allowed_recipes={URBANOPT_RUN_RECIPE},
     run_id_prefix="urbanopt_energy",
-    use_uuid_fallback=True,
     slug_lookup=True,
     domain_message="run_target must reference domain 'urbanopt'.",
     missing_message="Pass run_target or run_id.",
@@ -336,36 +337,6 @@ def prepare_project(
     }
 
 
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, dict):
-        return {str(key): _json_safe(val) for key, val in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
-
-
-def _worker_environment(garden_root: Path, run_dir: Path) -> dict[str, str]:
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    temp_dir = safe_ascii_temp_dir(garden_root, run_dir.name)
-    env["TEMP"] = str(temp_dir)
-    env["TMP"] = str(temp_dir)
-    return env
-
-
-def _record_worker_pid(garden_root: Path, run_id: str, proc: Any) -> None:
-    worker_pid = getattr(proc, "pid", None)
-    if worker_pid is None:
-        return
-    current = _URBANOPT_RUNS.get(garden_root, run_id)
-    if current is not None and current.get("worker_pid") is None:
-        current["worker_pid"] = worker_pid
-        _URBANOPT_RUNS.upsert(garden_root, current)
-
-
 def start_simulation(
     *,
     garden_root: str,
@@ -490,7 +461,7 @@ def _start_simulation_locked(
                 cwd=garden_root_path,
                 environment=_worker_environment(garden_root_path, project_dir),
             )
-            _record_worker_pid(garden_root_path, normalized_run_id, proc)
+            _record_worker_pid(_URBANOPT_RUNS, garden_root_path, normalized_run_id, proc)
         except Exception as exc:
             record.update(_URBANOPT_RUNS.failure_fields(str(exc), traceback.format_exc()))
             _URBANOPT_RUNS.upsert(garden_root_path, record)
@@ -512,45 +483,15 @@ def poll_simulation(
     """Read one URBANopt Energy run ledger record."""
     garden_root_path = require_garden_root(garden_root)
     manifest = GardenManifest.read(garden_root_path)
-    resolved_id = _URBANOPT_RUNS.resolve_run_id(run_target, run_id, recipe=URBANOPT_RUN_RECIPE)
-    record = _URBANOPT_RUNS.require(garden_root_path, resolved_id)
+    resolved_id, record = _URBANOPT_RUNS.resolve_record(
+        garden_root_path, run_target, run_id, garden_id=manifest.garden_id, recipe=URBANOPT_RUN_RECIPE
+    )
     return _result_from_record(
         garden_root=garden_root_path,
         manifest=manifest,
         record=record,
         message=f"URBANopt Energy run {record['runtime_status']}: {resolved_id}",
     )
-
-
-def list_run_outputs(
-    *,
-    garden_root: str,
-    run_target: dict[str, Any] | None = None,
-    run_id: str | None = None,
-) -> dict[str, Any]:
-    """List output files for one URBANopt Energy run ledger record."""
-    garden_root_path = require_garden_root(garden_root)
-    manifest = GardenManifest.read(garden_root_path)
-    resolved_id = _URBANOPT_RUNS.resolve_run_id(run_target, run_id, recipe=URBANOPT_RUN_RECIPE)
-    record = _URBANOPT_RUNS.require(garden_root_path, resolved_id)
-    outputs = list(record.get("outputs") or [])
-    return {
-        "matches": outputs,
-        "outputs": outputs,
-        "run_target": record["target"],
-        "runtime_status": record["runtime_status"],
-        "summary_view": {
-            "garden_target": manifest.target(),
-            "run_id": resolved_id,
-            "recipe": URBANOPT_RUN_RECIPE,
-            "runtime_status": record["runtime_status"],
-            "count": len(outputs),
-        },
-        "report": make_report(
-            status="ok",
-            message=f"Found {len(outputs)} output(s) for URBANopt Energy run {resolved_id}.",
-        ),
-    }
 
 
 def _run_urbanopt_job(
@@ -1067,7 +1008,6 @@ def read_urbanopt_results(
 
 
 __all__ = [
-    "DEFAULT_URBANOPT_NETWORK_POLICY",
     "URBANOPT_ARTIFACT_DOMAIN",
     "URBANOPT_PROJECT_FOLDER_ARTIFACT_TYPE",
     "URBANOPT_RUN_DOMAIN",
@@ -1076,7 +1016,6 @@ __all__ = [
     "URBANOPT_RUN_ROOT",
     "URBANOPT_RUN_TARGET_TYPE",
     "_URBANOPT_RUN_LEDGER",
-    "list_run_outputs",
     "poll_simulation",
     "prepare_project",
     "read_urbanopt_results",
