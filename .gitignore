@@ -19,3 +19,5 @@ rune_viewer/target/
 scripts/distribution/launcher/target/
 .pytest_cache/
 .ruff_cache/
+AGENTS.md
+.agents/skills/excalidraw-presentations/
